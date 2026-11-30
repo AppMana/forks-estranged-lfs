@@ -78,6 +78,15 @@ namespace Estranged.Lfs.Adapter.S3
             return string.Equals(targetKey, sharedKey, StringComparison.Ordinal) ? null : sharedKey;
         }
 
+        // Retired legacy LFS objects were migrated to the root of the bucket
+        // keyed by bare lowercase SHA-256 OID before `objects/<oid>` existed.
+        private string LegacyRootKeyFor(string oid)
+        {
+            if (string.IsNullOrEmpty(config.KeyPrefix) || !IsSha256Oid(oid))
+                return null;
+            return oid;
+        }
+
         private static async Task<GetObjectMetadataResponse> TryGetObjectMetadataAsync(IAmazonS3 s3, string bucket, string key, CancellationToken token)
         {
             try
@@ -210,25 +219,50 @@ namespace Estranged.Lfs.Adapter.S3
                     };
                 }
 
-                string sharedKey = SharedKeyFor(oid);
-                if (sharedKey == null || sharedClient == null)
+                if (sharedClient == null)
                     return null;
 
-                var sharedMeta = await TryGetObjectMetadataAsync(sharedClient, config.Bucket, sharedKey, bounded.Token).ConfigureAwait(false);
-                if (sharedMeta == null || size > 0 && sharedMeta.ContentLength != size)
+                string sharedKey = SharedKeyFor(oid);
+                string sourceKey = null;
+                GetObjectMetadataResponse sourceMeta = null;
+                if (sharedKey != null)
+                {
+                    var sharedMeta = await TryGetObjectMetadataAsync(sharedClient, config.Bucket, sharedKey, bounded.Token).ConfigureAwait(false);
+                    if (sharedMeta != null && (size <= 0 || sharedMeta.ContentLength == size))
+                    {
+                        sourceKey = sharedKey;
+                        sourceMeta = sharedMeta;
+                    }
+                }
+                if (sourceMeta == null)
+                {
+                    string legacyRootKey = LegacyRootKeyFor(oid);
+                    if (legacyRootKey != null)
+                    {
+                        var rootMeta = await TryGetObjectMetadataAsync(sharedClient, config.Bucket, legacyRootKey, bounded.Token).ConfigureAwait(false);
+                        if (rootMeta != null && (size <= 0 || rootMeta.ContentLength == size))
+                        {
+                            sourceKey = legacyRootKey;
+                            sourceMeta = rootMeta;
+                        }
+                    }
+                }
+                if (sourceMeta == null)
                     return null;
 
                 await sharedClient.CopyObjectAsync(new CopyObjectRequest
                 {
                     SourceBucket = config.Bucket,
-                    SourceKey = sharedKey,
+                    SourceKey = sourceKey,
                     DestinationBucket = config.Bucket,
                     DestinationKey = repoKey
                 }, bounded.Token).ConfigureAwait(false);
+                if (sharedKey != null && !string.Equals(sourceKey, sharedKey, StringComparison.Ordinal))
+                    populator?.TryEnqueue(config.Bucket, sourceKey, sharedKey);
                 return new SignedBlob
                 {
                     AlreadyExists = true,
-                    Size = sharedMeta.ContentLength,
+                    Size = sourceMeta.ContentLength,
                     Expiry = config.Expiry
                 };
             }

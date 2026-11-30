@@ -353,5 +353,52 @@ namespace Estranged.Lfs.Tests.Adapter.S3
             Assert.Empty(populator.Queued);
             mockClient.Verify(x => x.GetObjectMetadataAsync("my-bucket", It.Is<string>(key => key.StartsWith("objects/")), It.IsAny<CancellationToken>()), Times.Never);
         }
+
+        [Fact]
+        public async Task UploadBlobDeduplicatesFromMigratedRootBareOidWhenCanonicalSharedKeyIsAbsent()
+        {
+            var mockClient = mockRepository.Create<IAmazonS3>();
+            var populator = new RecordingPopulator();
+
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", $"AppMana/repo-a/{Oid}", It.IsAny<CancellationToken>()))
+                      .ThrowsAsync(new AmazonS3Exception("Not found", ErrorType.Sender, "NotFound", "requestId", HttpStatusCode.NotFound));
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", $"objects/{Oid}", It.IsAny<CancellationToken>()))
+                      .ThrowsAsync(new AmazonS3Exception("Not found", ErrorType.Sender, "NotFound", "requestId", HttpStatusCode.NotFound));
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", Oid, It.IsAny<CancellationToken>()))
+                      .ReturnsAsync(new GetObjectMetadataResponse { ContentLength = 15102 });
+            mockClient.Setup(x => x.CopyObjectAsync(It.Is<CopyObjectRequest>(r =>
+                          r.SourceBucket == "my-bucket" &&
+                          r.SourceKey == Oid &&
+                          r.DestinationBucket == "my-bucket" &&
+                          r.DestinationKey == $"AppMana/repo-a/{Oid}"), It.IsAny<CancellationToken>()))
+                      .ReturnsAsync(new CopyObjectResponse());
+
+            var adapter = new S3BlobAdapter(mockClient.Object, RepoA(), populator: populator, retryPolicy: Fast);
+            var signedBlob = await adapter.UriForUpload(Oid, 15102, CancellationToken.None);
+
+            Assert.True(signedBlob.AlreadyExists);
+            Assert.Null(signedBlob.Uri);
+            Assert.Equal(15102, signedBlob.Size);
+            Assert.Equal(("my-bucket", Oid, $"objects/{Oid}"), Assert.Single(populator.Queued));
+        }
+
+        [Fact]
+        public async Task UploadDoesNotDeduplicateFromMigratedRootBareOidWhenSizeDiffers()
+        {
+            var mockClient = PresigningClient();
+
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", $"AppMana/repo-a/{Oid}", It.IsAny<CancellationToken>()))
+                      .ThrowsAsync(new AmazonS3Exception("Not found", ErrorType.Sender, "NotFound", "requestId", HttpStatusCode.NotFound));
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", $"objects/{Oid}", It.IsAny<CancellationToken>()))
+                      .ThrowsAsync(new AmazonS3Exception("Not found", ErrorType.Sender, "NotFound", "requestId", HttpStatusCode.NotFound));
+            mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", Oid, It.IsAny<CancellationToken>()))
+                      .ReturnsAsync(new GetObjectMetadataResponse { ContentLength = 999 });
+
+            var adapter = new S3BlobAdapter(mockClient.Object, RepoA(), retryPolicy: Fast);
+            var signedBlob = await adapter.UriForUpload(Oid, 15102, CancellationToken.None);
+
+            Assert.False(signedBlob.AlreadyExists);
+            Assert.Equal($"https://s3.example/my-bucket/AppMana/repo-a/{Oid}?verb=PUT", signedBlob.Uri.ToString());
+        }
     }
 }
