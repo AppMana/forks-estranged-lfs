@@ -5,6 +5,7 @@
 // LFS_USERNAME, LFS_PASSWORD, GITHUB_*, BITBUCKET_*, S3_ACCELERATION,
 // LFS_AZUREBLOB_*) plus AWS_ENDPOINT_URL_S3 / AWS_REGION /
 // AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for SeaweedFS targeting.
+using Npgsql;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using System;
@@ -225,7 +226,8 @@ services.AddOpenTelemetry()
                     activity.SetTag("appmana.sampling.reason", "network_trace");
                 };
             })
-            .AddHttpClientInstrumentation();
+            .AddHttpClientInstrumentation()
+            .AddNpgsql();
         if (!string.IsNullOrWhiteSpace(otlpEndpoint))
         {
             tracing.AddOtlpExporter();
