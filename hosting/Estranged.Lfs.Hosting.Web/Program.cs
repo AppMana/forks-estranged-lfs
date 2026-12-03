@@ -153,6 +153,16 @@ if (isS3)
             .ToList());
     }
     services.AddHttpContextAccessor();
+    services.AddScoped<Func<string, IObjectStreamReader>>(sp => repositoryId =>
+    {
+        if (!registryEnabled) throw new InvalidOperationException("UUID repository service is not configured.");
+        var rootS3 = sp.GetRequiredService<IAmazonS3>();
+        var populator = sp.GetRequiredService<ISharedObjectPopulator>();
+        return new RepositoryScopedS3BlobAdapter(sp.GetRequiredService<RepositoryGrant>(),
+            repositoryId, lfsBucket, s3Endpoint, stsEndpoint,
+            sp.GetRequiredService<HttpClient>(), rootS3, sharedKeyPrefix, deduplicateUploads, populator,
+            logger: sp.GetRequiredService<ILogger<RepositoryScopedS3BlobAdapter>>());
+    });
     services.AddScoped<IBlobAdapter>(sp =>
     {
         var http = sp.GetRequiredService<IHttpContextAccessor>().HttpContext;

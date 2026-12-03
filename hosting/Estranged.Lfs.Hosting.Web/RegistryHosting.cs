@@ -37,6 +37,7 @@ public static class RegistryHosting
         services.AddSingleton(signer);
         services.AddSingleton<IStorageTokenIssuer>(signer);
         services.AddScoped<IRepositoryAuthenticator, RepositoryAuthenticator>();
+        services.AddScoped<OciSourceService>();
         services.AddScoped(sp => new EnrollmentService(sp.GetRequiredService<RepositoryDbContext>(), sp.GetRequiredService<RepositoryCredentialKeys>(), url));
         services.AddHttpClient();
     }
@@ -88,6 +89,123 @@ public static class RegistryHosting
             await service.RevokeCredential(await Actor(http), id, http.RequestAborted);
             return Results.NoContent();
         }));
+        MapOci(app);
+    }
+
+    static async Task<bool> AuthenticateOciAsync(HttpContext http, Guid id, LfsPermission permission)
+    {
+        http.Response.Headers["Docker-Distribution-Api-Version"] = "registry/2.0";
+        http.Response.Headers.CacheControl = "no-store";
+        var auth = http.RequestServices.GetRequiredService<IRepositoryAuthenticator>();
+        try
+        {
+            await auth.Authenticate(http.Request.Headers.Authorization, id.ToString("D"), permission, http.RequestAborted);
+            return true;
+        }
+        catch (AuthenticationException)
+        {
+            http.Response.Headers.WWWAuthenticate = "Basic realm=\"lfs.appmana.com\"";
+            http.Response.StatusCode = 401;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            http.Response.StatusCode = 403;
+            return false;
+        }
+    }
+
+    public static void MapOci(WebApplication app)
+    {
+        app.MapGet("/v2/", (HttpContext http) =>
+        {
+            http.Response.Headers["Docker-Distribution-Api-Version"] = "registry/2.0";
+            if (string.IsNullOrWhiteSpace(http.Request.Headers.Authorization))
+            {
+                http.Response.Headers.WWWAuthenticate = "Basic realm=\"lfs.appmana.com\"";
+                return Results.Unauthorized();
+            }
+            return Results.Ok(new { });
+        });
+
+        app.MapPost("/api/v1/repositories/{id:guid}/oci-manifests", async (HttpContext http, Guid id, OciManifestRequest request, OciSourceService oci, Func<string, IObjectStreamReader> readerFactory) =>
+        {
+            if (!await AuthenticateOciAsync(http, id, LfsPermission.Write)) return Results.Empty;
+            try
+            {
+                var reader = readerFactory(id.ToString("D"));
+                try
+                {
+                    var result = await oci.RegisterManifestAsync(id, request, reader, http.RequestAborted);
+                    return Results.Ok(result);
+                }
+                finally
+                {
+                    if (reader is IDisposable d) d.Dispose();
+                }
+            }
+            catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        });
+
+        app.MapMethods("/v2/{id:guid}/manifests/{reference}", new[] { "GET", "HEAD" }, async (HttpContext http, Guid id, string reference, OciSourceService oci) =>
+        {
+            if (!await AuthenticateOciAsync(http, id, LfsPermission.Read)) return;
+            var manifest = await oci.GetManifestAsync(id, reference, http.RequestAborted);
+            if (manifest == null)
+            {
+                http.Response.StatusCode = 404;
+                return;
+            }
+            var payload = System.Text.Encoding.UTF8.GetBytes(manifest.ManifestJson);
+            http.Response.ContentType = OciVirtualTar.ManifestMediaType;
+            http.Response.Headers["Docker-Content-Digest"] = manifest.Digest;
+            http.Response.ContentLength = payload.LongLength;
+            if (HttpMethods.IsGet(http.Request.Method))
+            {
+                await http.Response.Body.WriteAsync(payload, http.RequestAborted);
+            }
+        });
+
+        app.MapMethods("/v2/{id:guid}/blobs/{digest}", new[] { "GET", "HEAD" }, async (HttpContext http, Guid id, string digest, OciSourceService oci, Func<string, IObjectStreamReader> readerFactory) =>
+        {
+            if (!await AuthenticateOciAsync(http, id, LfsPermission.Read)) return;
+            var configJson = await oci.GetConfigJsonAsync(id, digest, http.RequestAborted);
+            if (configJson != null)
+            {
+                var payload = System.Text.Encoding.UTF8.GetBytes(configJson);
+                http.Response.ContentType = OciVirtualTar.ConfigMediaType;
+                http.Response.Headers["Docker-Content-Digest"] = digest;
+                http.Response.ContentLength = payload.LongLength;
+                if (HttpMethods.IsGet(http.Request.Method))
+                {
+                    await http.Response.Body.WriteAsync(payload, http.RequestAborted);
+                }
+                return;
+            }
+
+            var layer = await oci.GetLayerAsync(id, digest, http.RequestAborted);
+            if (layer == null)
+            {
+                http.Response.StatusCode = 404;
+                return;
+            }
+
+            http.Response.ContentType = layer.MediaType;
+            http.Response.Headers["Docker-Content-Digest"] = layer.Digest;
+            http.Response.ContentLength = layer.Size;
+            if (!HttpMethods.IsGet(http.Request.Method)) return;
+
+            var entries = OciVirtualTar.DeserializeEntries(layer.EntriesJson);
+            var reader = readerFactory(id.ToString("D"));
+            try
+            {
+                await OciVirtualTar.WriteLayerAsync(entries, layer.Os, reader, http.Response.Body, http.RequestAborted);
+            }
+            finally
+            {
+                if (reader is IDisposable d) d.Dispose();
+            }
+        });
     }
 }
 

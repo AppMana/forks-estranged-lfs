@@ -42,7 +42,7 @@ public sealed class RegistryTests : IAsyncLifetime
     {
         await using var db = Db(); var enrolled = await Service(db).Reconcile(owner, "external-id", Request(), default);
         await db.Database.MigrateAsync();
-        Assert.Single(await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(2, (await db.Database.GetAppliedMigrationsAsync()).Count());
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         Assert.Equal(enrolled.Id, (await db.Repositories.SingleAsync()).Id);
     }
