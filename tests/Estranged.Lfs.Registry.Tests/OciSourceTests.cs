@@ -1,9 +1,16 @@
 using System.Formats.Tar;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using Estranged.Lfs.Data;
 using Estranged.Lfs.Registry;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -74,6 +81,48 @@ public sealed class OciSourceUnitTests
     public void RejectsUnsafePaths(string badPath)
     {
         Assert.Throws<ArgumentException>(() => OciVirtualTar.NormalizeRelativePath(badPath));
+    }
+
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("HEAD")]
+    public async Task V2PingSupportsGetAndHeadForUnauthenticatedAndAuthenticatedRequests(string method)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddScoped<OciSourceService>(_ => null!);
+        builder.Services.AddSingleton<Func<string, IObjectStreamReader>>(_ => _ => null!);
+        await using var app = builder.Build();
+        RegistryHosting.MapOci(app);
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!
+                .Addresses.Single();
+
+            using var client = new HttpClient { BaseAddress = new Uri(address) };
+
+            using var unauthReq = new HttpRequestMessage(new HttpMethod(method), "/v2/");
+            using var unauthResp = await client.SendAsync(unauthReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+            Assert.Equal("registry/2.0", unauthResp.Headers.GetValues("Docker-Distribution-Api-Version").Single());
+            Assert.Contains("Basic realm=\"lfs.appmana.com\"", unauthResp.Headers.WwwAuthenticate.ToString());
+
+            using var authReq = new HttpRequestMessage(new HttpMethod(method), "/v2/");
+            authReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes("user:pass")));
+            using var authResp = await client.SendAsync(authReq);
+            Assert.Equal(HttpStatusCode.OK, authResp.StatusCode);
+            Assert.Equal("registry/2.0", authResp.Headers.GetValues("Docker-Distribution-Api-Version").Single());
+            if (method == "HEAD")
+            {
+                Assert.Empty(await authResp.Content.ReadAsByteArrayAsync());
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
     }
 }
 

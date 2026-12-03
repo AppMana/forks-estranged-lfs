@@ -117,7 +117,7 @@ public static class RegistryHosting
 
     public static void MapOci(WebApplication app)
     {
-        app.MapGet("/v2/", (HttpContext http) =>
+        app.MapMethods("/v2/", new[] { "GET", "HEAD" }, (HttpContext http) =>
         {
             http.Response.Headers["Docker-Distribution-Api-Version"] = "registry/2.0";
             if (string.IsNullOrWhiteSpace(http.Request.Headers.Authorization))
