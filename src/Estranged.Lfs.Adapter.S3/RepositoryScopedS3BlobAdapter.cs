@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.ExceptionServices;
@@ -18,7 +19,7 @@ namespace Estranged.Lfs.Adapter.S3
     // UUID routes never use the gateway's legacy, bucket-wide credentials.
     // Exchange the authenticated repository token lazily: MVC constructs the
     // controller before its authentication action filter runs.
-    public sealed class RepositoryScopedS3BlobAdapter : IBlobAdapter, IDisposable
+    public sealed class RepositoryScopedS3BlobAdapter : IBlobAdapter, IObjectStreamReader, IDisposable
     {
         private readonly RepositoryGrant grant;
         private readonly string repositoryId;
@@ -197,6 +198,57 @@ namespace Estranged.Lfs.Adapter.S3
             ValidateOid(oid);
             if (size < 0) throw new ArgumentOutOfRangeException(nameof(size));
             return RetryForbiddenAsync(oid, (current, attempt) => current.UriForUpload(oid, size, attempt), token);
+        }
+
+        public async Task<Stream> OpenReadAsync(string oid, CancellationToken token)
+        {
+            ValidateOid(oid);
+            await Adapter(token).ConfigureAwait(false);
+            var activeClient = client ?? throw new UnauthorizedAccessException("No authenticated S3 client for this repository.");
+            var response = await activeClient.GetObjectAsync(bucket, $"{grant.StoragePrefix}{oid}", token).ConfigureAwait(false);
+            return new OwnedResponseStream(response);
+        }
+
+        private sealed class OwnedResponseStream : Stream
+        {
+            private readonly Amazon.S3.Model.GetObjectResponse response;
+            private readonly Stream inner;
+
+            public OwnedResponseStream(Amazon.S3.Model.GetObjectResponse response)
+            {
+                this.response = response;
+                inner = response.ResponseStream;
+            }
+
+            public override bool CanRead => inner.CanRead;
+            public override bool CanSeek => inner.CanSeek;
+            public override bool CanWrite => false;
+            public override long Length => response.ContentLength;
+            public override long Position { get => inner.Position; set => inner.Position = value; }
+            public override void Flush() => inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => inner.ReadAsync(buffer, offset, count, cancellationToken);
+            public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    inner.Dispose();
+                    response.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+
+            public override async ValueTask DisposeAsync()
+            {
+                await inner.DisposeAsync().ConfigureAwait(false);
+                response.Dispose();
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         public void Dispose()

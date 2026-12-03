@@ -106,6 +106,101 @@ namespace Estranged.Lfs.Registry.Migrations
                     b.ToTable("lfs_repositories", (string)null);
                 });
 
+            modelBuilder.Entity("Estranged.Lfs.Registry.OciSourceLayer", b =>
+                {
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Digest")
+                        .HasMaxLength(71)
+                        .HasColumnType("character varying(71)");
+
+                    b.Property<string>("BucketKey")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("EntriesHash")
+                        .IsRequired()
+                        .HasMaxLength(71)
+                        .HasColumnType("character varying(71)");
+
+                    b.Property<string>("EntriesJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("MediaType")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Os")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("RepositoryId", "Digest");
+
+                    b.HasIndex("RepositoryId", "Os", "EntriesHash");
+
+                    b.ToTable("oci_source_layers", (string)null);
+                });
+
+            modelBuilder.Entity("Estranged.Lfs.Registry.OciSourceManifest", b =>
+                {
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Tag")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("CommitSha")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ConfigDigest")
+                        .IsRequired()
+                        .HasMaxLength(71)
+                        .HasColumnType("character varying(71)");
+
+                    b.Property<string>("ConfigJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Digest")
+                        .IsRequired()
+                        .HasMaxLength(71)
+                        .HasColumnType("character varying(71)");
+
+                    b.Property<string>("ManifestJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Os")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.HasKey("RepositoryId", "Tag");
+
+                    b.HasIndex("RepositoryId", "ConfigDigest");
+
+                    b.HasIndex("RepositoryId", "Digest");
+
+                    b.ToTable("oci_source_manifests", (string)null);
+                });
+
             modelBuilder.Entity("Estranged.Lfs.Registry.Provisioner", b =>
                 {
                     b.Property<string>("PrincipalKey")
@@ -228,6 +323,24 @@ namespace Estranged.Lfs.Registry.Migrations
                         .IsRequired();
 
                     b.Navigation("Repository");
+                });
+
+            modelBuilder.Entity("Estranged.Lfs.Registry.OciSourceLayer", b =>
+                {
+                    b.HasOne("Estranged.Lfs.Registry.LfsRepository", null)
+                        .WithMany()
+                        .HasForeignKey("RepositoryId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Estranged.Lfs.Registry.OciSourceManifest", b =>
+                {
+                    b.HasOne("Estranged.Lfs.Registry.LfsRepository", null)
+                        .WithMany()
+                        .HasForeignKey("RepositoryId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Estranged.Lfs.Registry.RepositoryCredential", b =>

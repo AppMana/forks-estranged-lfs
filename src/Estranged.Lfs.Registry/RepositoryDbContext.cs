@@ -73,6 +73,8 @@ namespace Estranged.Lfs.Registry
         public DbSet<AccessGrant> Grants => Set<AccessGrant>();
         public DbSet<RepositoryCredential> Credentials => Set<RepositoryCredential>();
         public DbSet<RegistryAudit> Audit => Set<RegistryAudit>();
+        public DbSet<OciSourceLayer> OciLayers => Set<OciSourceLayer>();
+        public DbSet<OciSourceManifest> OciManifests => Set<OciSourceManifest>();
         protected override void OnModelCreating(ModelBuilder model)
         {
             var repo = model.Entity<LfsRepository>();
@@ -111,6 +113,30 @@ namespace Estranged.Lfs.Registry
             audit.Property(x => x.ActorKey).IsRequired().HasMaxLength(64);
             audit.Property(x => x.Operation).IsRequired().HasMaxLength(64);
             audit.Property(x => x.ManagerKey).IsRequired().HasMaxLength(128);
+            var ociLayer = model.Entity<OciSourceLayer>();
+            ociLayer.ToTable("oci_source_layers");
+            ociLayer.HasKey(x => new { x.RepositoryId, x.Digest });
+            ociLayer.Property(x => x.Digest).HasMaxLength(71);
+            ociLayer.Property(x => x.Os).IsRequired().HasMaxLength(16);
+            ociLayer.Property(x => x.BucketKey).IsRequired().HasMaxLength(64);
+            ociLayer.Property(x => x.EntriesHash).IsRequired().HasMaxLength(71);
+            ociLayer.Property(x => x.MediaType).IsRequired().HasMaxLength(128);
+            ociLayer.Property(x => x.EntriesJson).IsRequired();
+            ociLayer.HasIndex(x => new { x.RepositoryId, x.Os, x.EntriesHash });
+            ociLayer.HasOne<LfsRepository>().WithMany().HasForeignKey(x => x.RepositoryId).OnDelete(DeleteBehavior.Cascade);
+            var ociManifest = model.Entity<OciSourceManifest>();
+            ociManifest.ToTable("oci_source_manifests");
+            ociManifest.HasKey(x => new { x.RepositoryId, x.Tag });
+            ociManifest.Property(x => x.Tag).HasMaxLength(128);
+            ociManifest.Property(x => x.CommitSha).IsRequired().HasMaxLength(64);
+            ociManifest.Property(x => x.Os).IsRequired().HasMaxLength(16);
+            ociManifest.Property(x => x.Digest).IsRequired().HasMaxLength(71);
+            ociManifest.Property(x => x.ConfigDigest).IsRequired().HasMaxLength(71);
+            ociManifest.Property(x => x.ConfigJson).IsRequired();
+            ociManifest.Property(x => x.ManifestJson).IsRequired();
+            ociManifest.HasIndex(x => new { x.RepositoryId, x.Digest });
+            ociManifest.HasIndex(x => new { x.RepositoryId, x.ConfigDigest });
+            ociManifest.HasOne<LfsRepository>().WithMany().HasForeignKey(x => x.RepositoryId).OnDelete(DeleteBehavior.Cascade);
         }
     }
     public sealed class RepositoryDbContextFactory : IDesignTimeDbContextFactory<RepositoryDbContext>

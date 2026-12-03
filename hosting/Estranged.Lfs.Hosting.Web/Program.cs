@@ -5,6 +5,9 @@
 // LFS_USERNAME, LFS_PASSWORD, GITHUB_*, BITBUCKET_*, S3_ACCELERATION,
 // LFS_AZUREBLOB_*) plus AWS_ENDPOINT_URL_S3 / AWS_REGION /
 // AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for SeaweedFS targeting.
+using Npgsql;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -153,6 +156,16 @@ if (isS3)
             .ToList());
     }
     services.AddHttpContextAccessor();
+    services.AddScoped<Func<string, IObjectStreamReader>>(sp => repositoryId =>
+    {
+        if (!registryEnabled) throw new InvalidOperationException("UUID repository service is not configured.");
+        var rootS3 = sp.GetRequiredService<IAmazonS3>();
+        var populator = sp.GetRequiredService<ISharedObjectPopulator>();
+        return new RepositoryScopedS3BlobAdapter(sp.GetRequiredService<RepositoryGrant>(),
+            repositoryId, lfsBucket, s3Endpoint, stsEndpoint,
+            sp.GetRequiredService<HttpClient>(), rootS3, sharedKeyPrefix, deduplicateUploads, populator,
+            logger: sp.GetRequiredService<ILogger<RepositoryScopedS3BlobAdapter>>());
+    });
     services.AddScoped<IBlobAdapter>(sp =>
     {
         var http = sp.GetRequiredService<IHttpContextAccessor>().HttpContext;
@@ -196,6 +209,30 @@ else if (isAzure)
 else throw new InvalidOperationException("Set LFS_BUCKET (S3) or LFS_AZUREBLOB_CONNECTIONSTRING (Azure).");
 
 services.AddLfsApi();
+
+var otlpEndpoint = cfg["OTEL_EXPORTER_OTLP_ENDPOINT"];
+var otelServiceName = cfg["OTEL_SERVICE_NAME"] ?? "estranged-lfs";
+services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService(otelServiceName))
+    .WithTracing(tracing =>
+    {
+        tracing
+            .AddSource(OciSourceService.Telemetry.Name)
+            .AddAspNetCoreInstrumentation(opts =>
+            {
+                opts.Filter = ctx => ctx.Request.Path != "/healthz" && ctx.Request.Path != "/readyz";
+                opts.EnrichWithHttpRequest = (activity, req) =>
+                {
+                    activity.SetTag("appmana.sampling.reason", "network_trace");
+                };
+            })
+            .AddHttpClientInstrumentation()
+            .AddNpgsql();
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+        {
+            tracing.AddOtlpExporter();
+        }
+    });
 
 // Health endpoint without auth, plus the LFS controllers.
 var app = builder.Build();
