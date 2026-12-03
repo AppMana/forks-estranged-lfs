@@ -178,10 +178,31 @@ namespace Estranged.Lfs.Registry
             };
 
             await using var writer = new TarWriter(output, TarEntryFormat.Pax, leaveOpen: true);
+            var emittedDirs = new HashSet<string>(StringComparer.Ordinal);
             foreach (var entry in ordered)
             {
                 var relPath = NormalizeRelativePath(entry.Path);
                 var tarName = FormatTarEntryPath(relPath, normalizedOs, entry.IsWhiteout);
+                // Windows CimFS requires parent directory entries to exist before files under them.
+                var slashIdx = tarName.IndexOf('/');
+                while (slashIdx > 0)
+                {
+                    var dirName = tarName[..(slashIdx + 1)];
+                    if (emittedDirs.Add(dirName))
+                    {
+                        var dirEntry = new PaxTarEntry(TarEntryType.Directory, dirName, deterministicPax)
+                        {
+                            ModificationTime = DateTimeOffset.UnixEpoch,
+                            Uid = 0,
+                            Gid = 0,
+                            UserName = string.Empty,
+                            GroupName = string.Empty,
+                            Mode = (UnixFileMode)0x1ED, // 0755
+                        };
+                        await writer.WriteEntryAsync(dirEntry, token).ConfigureAwait(false);
+                    }
+                    slashIdx = tarName.IndexOf('/', slashIdx + 1);
+                }
                 var tarEntry = new PaxTarEntry(TarEntryType.RegularFile, tarName, deterministicPax)
                 {
                     ModificationTime = DateTimeOffset.UnixEpoch,
