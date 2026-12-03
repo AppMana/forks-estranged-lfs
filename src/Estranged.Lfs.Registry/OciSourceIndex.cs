@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Formats.Tar;
 using System.Globalization;
 using System.IO;
@@ -272,6 +273,7 @@ namespace Estranged.Lfs.Registry
 
     public sealed class OciSourceService
     {
+        public static readonly ActivitySource Telemetry = new("Estranged.Lfs.Oci");
         private readonly RepositoryDbContext db;
 
         public OciSourceService(RepositoryDbContext db) => this.db = db;
@@ -282,6 +284,11 @@ namespace Estranged.Lfs.Registry
             IObjectStreamReader blobs,
             CancellationToken token)
         {
+            using var activity = Telemetry.StartActivity("oci.register_manifest", ActivityKind.Server);
+            activity?.SetTag("lfs.repository.id", repositoryId.ToString("D"));
+            activity?.SetTag("oci.commit_sha", request?.CommitSha);
+            activity?.SetTag("oci.os", request?.Os);
+            activity?.SetTag("appmana.sampling.reason", "network_trace");
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (string.IsNullOrWhiteSpace(request.CommitSha) || request.CommitSha.Length > 64 ||
                 request.CommitSha.Any(c => !char.IsLetterOrDigit(c) && c != '-' && c != '_'))
@@ -418,6 +425,16 @@ namespace Estranged.Lfs.Registry
             }
 
             await db.SaveChangesAsync(token).ConfigureAwait(false);
+            var reusedCount = descriptors.Count(d => d.Reused);
+            var totalBytes = descriptors.Sum(d => d.Size);
+            var hashedBytes = descriptors.Where(d => !d.Reused).Sum(d => d.Size);
+            activity?.SetTag("oci.manifest.tag", tag);
+            activity?.SetTag("oci.manifest.digest", manifestDigest);
+            activity?.SetTag("oci.layers.total", descriptors.Count);
+            activity?.SetTag("oci.layers.reused", reusedCount);
+            activity?.SetTag("oci.layers.hashed", descriptors.Count - reusedCount);
+            activity?.SetTag("oci.layers.total_bytes", totalBytes);
+            activity?.SetTag("oci.layers.hashed_bytes", hashedBytes);
             return new OciManifestResult(tag, manifestDigest, configDigest, descriptors.ToArray());
         }
 

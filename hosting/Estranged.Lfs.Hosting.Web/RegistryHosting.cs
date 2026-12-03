@@ -196,6 +196,14 @@ public static class RegistryHosting
             if (!HttpMethods.IsGet(http.Request.Method)) return;
 
             var entries = OciVirtualTar.DeserializeEntries(layer.EntriesJson);
+            using var activity = OciSourceService.Telemetry.StartActivity("oci.stream_virtual_tar", System.Diagnostics.ActivityKind.Server);
+            activity?.SetTag("lfs.repository.id", id.ToString("D"));
+            activity?.SetTag("oci.layer.digest", layer.Digest);
+            activity?.SetTag("oci.layer.bucket_key", layer.BucketKey);
+            activity?.SetTag("oci.layer.size_bytes", layer.Size);
+            activity?.SetTag("oci.layer.entry_count", entries.Length);
+            activity?.SetTag("oci.os", layer.Os);
+            activity?.SetTag("appmana.sampling.reason", "network_trace");
             var reader = readerFactory(id.ToString("D"));
             try
             {
