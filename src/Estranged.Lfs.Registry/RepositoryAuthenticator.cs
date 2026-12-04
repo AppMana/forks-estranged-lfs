@@ -26,23 +26,50 @@ namespace Estranged.Lfs.Registry
         readonly RepositoryGrant grant;
         public RepositoryAuthenticator(RepositoryDbContext db, RepositoryCredentialKeys keys, IIdentityVerifier identities, IStorageTokenIssuer issuer, RepositoryGrant grant)
         { this.db = db; this.keys = keys; this.identities = identities; this.issuer = issuer; this.grant = grant; }
-        public async Task Authenticate(string authorization, string repositoryId, LfsPermission permission, CancellationToken token)
+        async Task<LfsRepository> Repository(string repositoryId, CancellationToken token)
         {
             if (!RepositoryGrant.IsRepositoryId(repositoryId)) throw new AuthenticationException("Invalid repository.");
             var id = Guid.Parse(repositoryId);
             var repository = await db.Repositories.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.Enabled, token);
             if (repository == null || !RepositoryGrant.IsStoragePrefix(repository.StoragePrefix)) throw new UnauthorizedAccessException();
+            return repository;
+        }
+        static bool TryBasic(string authorization, out string user, out string password)
+        {
+            user = password = null;
+            if (authorization?.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase) != true) return false;
+            string basic;
+            try { basic = Encoding.UTF8.GetString(Convert.FromBase64String(authorization[6..].Trim())); }
+            catch (FormatException) { throw new AuthenticationException("Invalid credentials."); }
+            int separator = basic.IndexOf(':');
+            if (separator < 1) throw new AuthenticationException("Invalid credentials.");
+            user = basic[..separator]; password = basic[(separator + 1)..];
+            return true;
+        }
+        // Registry manifest and blob reads accept the repository's pull
+        // credential in addition to everything Authenticate accepts for reads.
+        public async Task AuthenticateRegistryRead(string authorization, string repositoryId, CancellationToken token)
+        {
+            if (!TryBasic(authorization, out var user, out var password) || user != "pull")
+            {
+                await Authenticate(authorization, repositoryId, LfsPermission.Read, token);
+                return;
+            }
+            if (!RepositoryGrant.IsRepositoryId(repositoryId) || !keys.VerifyPull(Guid.Parse(repositoryId), password)) throw new AuthenticationException("Invalid credentials.");
+            var repository = await Repository(repositoryId, token);
+            grant.RepositoryId = repositoryId;
+            grant.StoragePrefix = repository.StoragePrefix;
+            grant.AccessToken = issuer.Issue(repository.Id, repository.StoragePrefix, false, DateTime.UtcNow.AddMinutes(5));
+        }
+        public async Task Authenticate(string authorization, string repositoryId, LfsPermission permission, CancellationToken token)
+        {
+            var repository = await Repository(repositoryId, token);
+            var id = repository.Id;
             string assertion = null;
             DateTime expires = DateTime.UtcNow.AddMinutes(5);
             var write = (permission & LfsPermission.Write) != 0;
-            if (authorization?.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase) == true)
+            if (TryBasic(authorization, out var user, out var password))
             {
-                string basic;
-                try { basic = Encoding.UTF8.GetString(Convert.FromBase64String(authorization[6..].Trim())); }
-                catch (FormatException) { throw new AuthenticationException("Invalid credentials."); }
-                int separator = basic.IndexOf(':');
-                if (separator < 1) throw new AuthenticationException("Invalid credentials.");
-                string user = basic[..separator], password = basic[(separator + 1)..];
                 if (user == "t")
                 {
                     var credentialId = RepositoryCredentialKeys.CredentialId(password);

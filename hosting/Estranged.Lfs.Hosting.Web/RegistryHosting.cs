@@ -36,7 +36,8 @@ public static class RegistryHosting
         var signer = new StorageTokenIssuer(url, File.ReadAllText(config["LFS_SIGNING_KEY_FILE"]));
         services.AddSingleton(signer);
         services.AddSingleton<IStorageTokenIssuer>(signer);
-        services.AddScoped<IRepositoryAuthenticator, RepositoryAuthenticator>();
+        services.AddScoped<RepositoryAuthenticator>();
+        services.AddScoped<IRepositoryAuthenticator>(sp => sp.GetRequiredService<RepositoryAuthenticator>());
         services.AddScoped<OciSourceService>();
         services.AddScoped(sp => new EnrollmentService(sp.GetRequiredService<RepositoryDbContext>(), sp.GetRequiredService<RepositoryCredentialKeys>(), url));
         services.AddHttpClient();
@@ -96,10 +97,11 @@ public static class RegistryHosting
     {
         http.Response.Headers["Docker-Distribution-Api-Version"] = "registry/2.0";
         http.Response.Headers.CacheControl = "no-store";
-        var auth = http.RequestServices.GetRequiredService<IRepositoryAuthenticator>();
+        var auth = http.RequestServices.GetRequiredService<RepositoryAuthenticator>();
         try
         {
-            await auth.Authenticate(http.Request.Headers.Authorization, id.ToString("D"), permission, http.RequestAborted);
+            if (permission == LfsPermission.Read) await auth.AuthenticateRegistryRead(http.Request.Headers.Authorization, id.ToString("D"), http.RequestAborted);
+            else await auth.Authenticate(http.Request.Headers.Authorization, id.ToString("D"), permission, http.RequestAborted);
             return true;
         }
         catch (AuthenticationException)
@@ -126,6 +128,12 @@ public static class RegistryHosting
                 return Results.Unauthorized();
             }
             return Results.Ok(new { });
+        });
+
+        app.MapPost("/api/v1/repositories/{id:guid}/pull-credential", async (HttpContext http, Guid id, RepositoryCredentialKeys keys) =>
+        {
+            if (!await AuthenticateOciAsync(http, id, LfsPermission.Write)) return Results.Empty;
+            return Results.Ok(new PullCredentialResponse("pull", keys.PullCredential(id)));
         });
 
         app.MapPost("/api/v1/repositories/{id:guid}/oci-manifests", async (HttpContext http, Guid id, OciManifestRequest request, OciSourceService oci, Func<string, IObjectStreamReader> readerFactory) =>
@@ -217,6 +225,7 @@ public static class RegistryHosting
     }
 }
 
+public sealed record PullCredentialResponse(string Username, string Password);
 public sealed record TrustedIssuer(string Issuer, string CaFile = null, string DiscoveryTokenFile = null);
 public sealed class FederatedIdentityVerifier : IIdentityVerifier
 {

@@ -38,6 +38,21 @@ namespace Estranged.Lfs.Registry
             var actual = Encoding.UTF8.GetBytes(supplied);
             return CryptographicOperations.FixedTimeEquals(expected, actual);
         }
+        // A pull credential reads one repository's /v2 registry. It is derived
+        // from the repository id on every request, so nothing is stored and it
+        // stays valid for as long as its key version is configured.
+        public string PullCredential(Guid repositoryId) => PullCredential(repositoryId, ActiveVersion);
+        string PullCredential(Guid repositoryId, string version)
+        {
+            var digest = HMACSHA256.HashData(keys[version], Encoding.UTF8.GetBytes("lfs-pull1:" + repositoryId.ToString("D") + ":" + version));
+            return "lfsp1." + version + "." + Convert.ToBase64String(digest).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+        public bool VerifyPull(Guid repositoryId, string supplied)
+        {
+            var parts = supplied?.Split('.');
+            if (repositoryId == Guid.Empty || parts?.Length != 3 || parts[0] != "lfsp1" || !keys.ContainsKey(parts[1])) return false;
+            return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(PullCredential(repositoryId, parts[1])), Encoding.UTF8.GetBytes(supplied));
+        }
         public static Guid? CredentialId(string supplied)
         {
             var parts = supplied?.Split('.');
