@@ -34,6 +34,65 @@ public sealed class OciSourceUnitTests
 
     private static string HexSha256(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
+    private sealed class ForwardOnlyStream : Stream
+    {
+        private readonly Stream inner;
+        public ForwardOnlyStream(byte[] bytes) => inner = new MemoryStream(bytes, writable: false);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    // Object storage answers with response streams that cannot seek, like the registration's hashing sink.
+    private sealed class StorageBlobReader : IObjectStreamReader
+    {
+        private readonly Dictionary<string, byte[]> blobs;
+        public StorageBlobReader(Dictionary<string, byte[]> blobs) => this.blobs = blobs;
+        public Task<Stream> OpenReadAsync(string oid, CancellationToken token) =>
+            Task.FromResult<Stream>(new ForwardOnlyStream(blobs[oid]));
+    }
+
+    [Theory]
+    [InlineData("linux")]
+    [InlineData("windows")]
+    public async Task VirtualTarStreamsBlobsThatCannotSeekIntoOutputsThatCannotSeek(string os)
+    {
+        var meta = Encoding.UTF8.GetBytes("fileFormatVersion: 2\nguid: 0123\n");
+        var model = Enumerable.Range(0, 70000).Select(i => (byte)i).ToArray();
+        var blobs = new Dictionary<string, byte[]> { [HexSha256(meta)] = meta, [HexSha256(model)] = model };
+        var entries = new[]
+        {
+            new OciSourceEntry("Assets/Props/Chair.fbx", HexSha256(model), model.Length, "0644"),
+            new OciSourceEntry("Assets/Props/Chair.fbx.meta", HexSha256(meta), meta.Length, "0644"),
+        };
+
+        var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, os, new StorageBlobReader(blobs), default);
+
+        await using var expected = new MemoryStream();
+        await OciVirtualTar.WriteLayerAsync(entries, os, new CountingBlobReader(blobs), expected, default);
+        Assert.Equal(expected.Length, size);
+        Assert.Equal(OciVirtualTar.Sha256Prefixed(expected.ToArray()), digest);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public async Task VirtualTarRefusesBlobsWhoseLengthDiffersFromTheEntry(int difference)
+    {
+        var bytes = Encoding.UTF8.GetBytes("stored object");
+        var oid = HexSha256(bytes);
+        var entries = new[] { new OciSourceEntry("Assets/a.txt", oid, bytes.Length + difference, "0644") };
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, "linux", new StorageBlobReader(new() { [oid] = bytes }), default));
+    }
+
     [Theory]
     [InlineData("linux", "Assets/Art/hero.png", "Assets/Art/.wh.old.png")]
     [InlineData("windows", "Files/Assets/Art/hero.png", "Files/Assets/Art/.wh.old.png")]

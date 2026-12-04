@@ -222,7 +222,7 @@ namespace Estranged.Lfs.Registry
                 {
                     ValidateOid(entry.Oid);
                     await using var blobStream = await blobs.OpenReadAsync(entry.Oid, token).ConfigureAwait(false);
-                    tarEntry.DataStream = blobStream;
+                    tarEntry.DataStream = new DeclaredLengthStream(blobStream, entry.Size, relPath);
                     await writer.WriteEntryAsync(tarEntry, token).ConfigureAwait(false);
                 }
             }
@@ -237,6 +237,96 @@ namespace Estranged.Lfs.Registry
             await using var sink = new HashingNullStream();
             await WriteLayerAsync(entries, os, blobs, sink, token).ConfigureAwait(false);
             return (sink.GetSha256Digest(), sink.BytesWritten);
+        }
+
+        /// <summary>
+        /// Presents a forward-only blob as a stream of its manifest size, so the tar header is written before
+        /// the data without buffering, and fails when storage holds a different number of bytes.
+        /// </summary>
+        private sealed class DeclaredLengthStream : Stream
+        {
+            private readonly Stream inner;
+            private readonly long length;
+            private readonly string path;
+            private long position;
+
+            public DeclaredLengthStream(Stream inner, long length, string path)
+            {
+                if (length < 0) throw new InvalidDataException($"Entry '{path}' declares a negative size.");
+                this.inner = inner;
+                this.length = length;
+                this.path = path;
+                if (length == 0) RequireEnd();
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => length;
+
+            public override long Position
+            {
+                get => position;
+                set => Seek(value, SeekOrigin.Begin);
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                var target = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => position + offset,
+                    SeekOrigin.End => length + offset,
+                    _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+                };
+                if (target != position) throw new NotSupportedException("Blob streams are read forward only.");
+                return position;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+            public override int Read(Span<byte> buffer)
+            {
+                var remaining = length - position;
+                if (remaining == 0 || buffer.Length == 0) return 0;
+                var read = inner.Read(buffer[..(int)Math.Min(buffer.Length, remaining)]);
+                return Advance(read);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                var remaining = length - position;
+                if (remaining == 0 || buffer.Length == 0) return 0;
+                var read = await inner.ReadAsync(buffer[..(int)Math.Min(buffer.Length, remaining)], cancellationToken).ConfigureAwait(false);
+                if (read == 0) throw Mismatch("fewer");
+                position += read;
+                if (position == length && await inner.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false) != 0)
+                    throw Mismatch("more");
+                return read;
+            }
+
+            private int Advance(int read)
+            {
+                if (read == 0) throw Mismatch("fewer");
+                position += read;
+                if (position == length) RequireEnd();
+                return read;
+            }
+
+            private void RequireEnd()
+            {
+                if (inner.Read(new byte[1]) != 0) throw Mismatch("more");
+            }
+
+            private InvalidDataException Mismatch(string relation) =>
+                new($"Stored object for '{path}' holds {relation} bytes than its declared size {length}.");
+
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
         private sealed class HashingNullStream : Stream
