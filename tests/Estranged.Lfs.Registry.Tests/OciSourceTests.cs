@@ -92,6 +92,8 @@ public sealed class OciSourceUnitTests
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddScoped<OciSourceService>(_ => null!);
         builder.Services.AddSingleton<Func<string, IObjectStreamReader>>(_ => _ => null!);
+        builder.Services.AddScoped<EnrollmentService>(_ => null!);
+        builder.Services.AddSingleton<RepositoryCredentialKeys>(_ => null!);
         await using var app = builder.Build();
         RegistryHosting.MapOci(app);
         await app.StartAsync();

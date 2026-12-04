@@ -130,12 +130,15 @@ public static class RegistryHosting
             return Results.Ok(new { });
         });
 
-        app.MapPost("/api/v1/repositories/{id:guid}/pull-credential", async (HttpContext http, Guid id, RepositoryCredentialKeys keys) =>
-        {
-            if (!await AuthenticateOciAsync(http, id, LfsPermission.Write)) return Results.Empty;
-            return Results.Ok(new PullCredentialResponse("pull", keys.PullCredential(id)));
-        });
 
+        // The controllers that manage a repository hand its pull credential to
+        // kubelet as an image pull secret.
+        app.MapPost("/api/v1/repositories/{id:guid}/pull-credential", (HttpContext http, Guid id, RepositoryCredentialKeys keys, EnrollmentService service) => Control(http, async () =>
+        {
+            var actor = await Actor(http);
+            if (!await service.CanManage(actor, id, http.RequestAborted)) throw new RegistryDeniedException();
+            return Results.Ok(new PullCredentialResponse("pull", keys.PullCredential(id)));
+        }));
         app.MapPost("/api/v1/repositories/{id:guid}/oci-manifests", async (HttpContext http, Guid id, OciManifestRequest request, OciSourceService oci, Func<string, IObjectStreamReader> readerFactory) =>
         {
             if (!await AuthenticateOciAsync(http, id, LfsPermission.Write)) return Results.Empty;

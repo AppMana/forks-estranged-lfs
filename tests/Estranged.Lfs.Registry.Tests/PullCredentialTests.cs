@@ -125,7 +125,11 @@ public sealed class PullCredentialTests : IAsyncLifetime
         builder.Services.AddDbContext<RepositoryDbContext>(o => o.UseNpgsql(connection));
         builder.Services.AddScoped<RepositoryGrant>();
         builder.Services.AddSingleton(Keys);
-        builder.Services.AddSingleton(Mock.Of<IIdentityVerifier>());
+        var identities = new Mock<IIdentityVerifier>();
+        identities.Setup(x => x.Verify("owner-token", It.IsAny<CancellationToken>())).ReturnsAsync(new VerifiedIdentity(owner, DateTime.UtcNow.AddMinutes(5)));
+        identities.Setup(x => x.Verify("stranger-token", It.IsAny<CancellationToken>())).ReturnsAsync(new VerifiedIdentity(new Principal("https://issuer.test", "stranger"), DateTime.UtcNow.AddMinutes(5)));
+        builder.Services.AddSingleton(identities.Object);
+        builder.Services.AddScoped(sp => new EnrollmentService(sp.GetRequiredService<RepositoryDbContext>(), Keys, "https://lfs.test"));
         var issuer = new Mock<IStorageTokenIssuer>();
         issuer.Setup(x => x.Issue(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<DateTime>())).Returns("storage-token");
         builder.Services.AddSingleton(issuer.Object);
@@ -151,7 +155,7 @@ public sealed class PullCredentialTests : IAsyncLifetime
 
             using (var derive = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/repositories/{a.Id}/pull-credential"))
             {
-                derive.Headers.TryAddWithoutValidation("Authorization", Basic("t", a.Credential));
+                derive.Headers.TryAddWithoutValidation("Authorization", "Bearer owner-token");
                 using var response = await client.SendAsync(derive);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 var body = await response.Content.ReadFromJsonAsync<PullCredentialResponse>();
@@ -159,7 +163,8 @@ public sealed class PullCredentialTests : IAsyncLifetime
                 Assert.Equal(Keys.PullCredential(a.Id), body.Password);
             }
             Assert.Equal(HttpStatusCode.Unauthorized, await Send(HttpMethod.Post, $"/api/v1/repositories/{a.Id}/pull-credential", pullA));
-            Assert.Equal(HttpStatusCode.Unauthorized, await Send(HttpMethod.Post, $"/api/v1/repositories/{b.Id}/pull-credential", Basic("t", a.Credential)));
+            Assert.Equal(HttpStatusCode.Unauthorized, await Send(HttpMethod.Post, $"/api/v1/repositories/{a.Id}/pull-credential", Basic("t", a.Credential)));
+            Assert.Equal(HttpStatusCode.Forbidden, await Send(HttpMethod.Post, $"/api/v1/repositories/{a.Id}/pull-credential", "Bearer stranger-token"));
 
             Assert.Equal(HttpStatusCode.NotFound, await Send(HttpMethod.Get, $"/v2/{a.Id}/manifests/{new string('1', 40)}-linux", pullA));
             Assert.Equal(HttpStatusCode.NotFound, await Send(HttpMethod.Head, $"/v2/{a.Id}/blobs/sha256:{new string('0', 64)}", pullA));
