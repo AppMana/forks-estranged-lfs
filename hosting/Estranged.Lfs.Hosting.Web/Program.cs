@@ -117,6 +117,17 @@ static AmazonS3Client CreateS3Client(string endpoint, string region, string acce
     return new AmazonS3Client(s3Config);
 }
 
+if (!string.IsNullOrEmpty(cfg["LFS_HARBOR_GIT_REPOSITORIES"]))
+{
+    var bindings = JsonSerializer.Deserialize<Dictionary<Guid, string>>(cfg["LFS_HARBOR_GIT_REPOSITORIES"]);
+    var endpoint = cfg["LFS_HARBOR_S3_ENDPOINT"];
+    if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+        string.IsNullOrEmpty(cfg["LFS_HARBOR_S3_ACCESS_KEY"]) || string.IsNullOrEmpty(cfg["LFS_HARBOR_S3_SECRET_KEY"]))
+        throw new InvalidOperationException("Harbor source delivery requires an HTTPS endpoint reachable by workers and a read-only storage credential.");
+    services.AddSingleton(_ => new HarborGitLayers(CreateS3Client(endpoint, cfg["AWS_REGION"] ?? "us-east-1",
+        cfg["LFS_HARBOR_S3_ACCESS_KEY"], cfg["LFS_HARBOR_S3_SECRET_KEY"], false),
+        cfg["LFS_HARBOR_S3_BUCKET"] ?? "harbor-registry", bindings));
+}
 if      (isDictAuth) services.AddLfsDictionaryAuthenticator(new Dictionary<string, string> { { lfsUser, lfsPass } });
 else if (isGhAuth)   services.AddLfsGitHubAuthenticator(new GitHubAuthenticatorConfig    { Organisation = ghOrg, Repository = ghRepo });
 else if (isBbAuth)   services.AddLfsBitBucketAuthenticator(new BitBucketAuthenticatorConfig { Workspace = bbWs, Repository = bbRepo });

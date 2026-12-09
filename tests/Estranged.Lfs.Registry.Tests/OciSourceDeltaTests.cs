@@ -313,6 +313,27 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ComposedSourceKeepsVirtualObjectsBelowTheHarborLayers()
+    {
+        await using var db = Db();
+        var service = new OciSourceService(db);
+        var tree = BaseTree();
+        var lfs = await Register(service, '1', null, tree, OciSourceKinds.Lfs);
+        var child = await Register(service, '2', '1', tree.Append(File("asset", "a")).ToArray(), OciSourceKinds.Lfs);
+        Assert.Equal(lfs.Layers.Select(l => l.Digest), child.Layers.Take(lfs.Layers.Length).Select(l => l.Digest));
+        var git = new OciLayerDescriptor(OciVirtualTar.LayerMediaType, "sha256:" + new string('a', 64), 1024, "git", true);
+        var image = await service.ComposeLinuxAsync(repositoryId, Commit('2'), new[] { git }, default);
+        using var config = JsonDocument.Parse(image.ConfigJson);
+        var ids = config.RootElement.GetProperty("rootfs").GetProperty("diff_ids").EnumerateArray().Select(l => l.GetString());
+        Assert.Equal(child.Layers.Select(l => l.Digest).Append(git.Digest), ids);
+        Assert.Equal(image.Digest, (await service.ComposeLinuxAsync(repositoryId, Commit('2'), new[] { git }, default)).Digest);
+        await Assert.ThrowsAsync<OciManifestConflictException>(() => service.ComposeLinuxAsync(repositoryId, Commit('2'), Array.Empty<OciLayerDescriptor>(), default));
+        Assert.Null(await service.GetLayerAsync(repositoryId, git.Digest, default));
+        var empty = await Register(service, '3', null, Array.Empty<OciSourceEntry>(), OciSourceKinds.Lfs);
+        Assert.Empty(empty.Layers);
+    }
+
+    [Fact]
     public async Task LfsAndSourceManifestsOfOneCommitHaveTheirOwnTags()
     {
         await using var db = Db();

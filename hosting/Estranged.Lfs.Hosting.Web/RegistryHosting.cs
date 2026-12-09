@@ -159,6 +159,25 @@ public static class RegistryHosting
             catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
         });
 
+        app.MapPost("/api/v1/repositories/{id:guid}/oci-compositions", async (HttpContext http, Guid id,
+            GitComposition request, OciSourceService oci) =>
+        {
+            if (!await AuthenticateOciAsync(http, id, LfsPermission.Write)) return Results.Empty;
+            var git = http.RequestServices.GetService<HarborGitLayers>();
+            if (git == null) return Results.NotFound();
+            try
+            {
+                var layers = await git.Resolve(id, request.CommitSha, request.GitManifestDigest, http.RequestAborted);
+                if (layers == null) return Results.NotFound();
+                var image = await oci.ComposeLinuxAsync(id, request.CommitSha, layers, http.RequestAborted);
+                return Results.Ok(new { tag = image.Tag, manifestDigest = image.Digest });
+            }
+            catch (OciManifestConflictException e) { return Results.Conflict(new { error = e.Message }); }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+            catch (JsonException) { return Results.BadRequest(new { error = "Invalid Git image metadata." }); }
+            catch (KeyNotFoundException) { return Results.BadRequest(new { error = "Incomplete Git image metadata." }); }
+        });
+
         app.MapMethods("/v2/{id:guid}/manifests/{reference}", new[] { "GET", "HEAD" }, async (HttpContext http, Guid id, string reference, OciSourceService oci) =>
         {
             if (!await AuthenticateOciAsync(http, id, LfsPermission.Read)) return;
@@ -198,6 +217,23 @@ public static class RegistryHosting
             var layer = await oci.GetLayerAsync(id, digest, http.RequestAborted);
             if (layer == null)
             {
+                var git = http.RequestServices.GetService<HarborGitLayers>();
+                if (git != null)
+                {
+                    var blob = await git.Locate(id, digest, HttpMethods.IsHead(http.Request.Method), http.RequestAborted);
+                    if (blob.HasValue)
+                    {
+                        http.Response.Headers["Docker-Content-Digest"] = digest;
+                        if (blob.Value.Download != null)
+                            http.Response.Redirect(blob.Value.Download, permanent: false, preserveMethod: true);
+                        else
+                        {
+                            http.Response.ContentType = "application/octet-stream";
+                            http.Response.ContentLength = blob.Value.Size;
+                        }
+                        return;
+                    }
+                }
                 http.Response.StatusCode = 404;
                 return;
             }
@@ -229,6 +265,7 @@ public static class RegistryHosting
     }
 }
 
+public sealed record GitComposition(string CommitSha, string GitManifestDigest);
 public sealed record PullCredentialResponse(string Username, string Password);
 public sealed record TrustedIssuer(string Issuer, string CaFile = null, string DiscoveryTokenFile = null);
 public sealed class FederatedIdentityVerifier : IIdentityVerifier

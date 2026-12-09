@@ -820,7 +820,7 @@ namespace Estranged.Lfs.Registry
                 OciSourceTree.ValidateRequestEntry(raw);
                 return raw with { Path = OciVirtualTar.NormalizeRelativePath(raw.Path) };
             }).ToArray();
-            if (entries.Length == 0) throw new ArgumentException("At least one entry is required.", nameof(request));
+            if (entries.Length == 0 && request.Kind != OciSourceKinds.Lfs) throw new ArgumentException("At least one entry is required.", nameof(request));
             OciSourceTree.ValidateTree(entries);
 
             var tag = request.Kind == OciSourceKinds.Lfs ? $"{request.CommitSha}-{os}-lfs" : $"{request.CommitSha}-{os}";
@@ -845,10 +845,11 @@ namespace Estranged.Lfs.Registry
             var descriptors = new List<OciLayerDescriptor>();
             Chain chain = null;
 
-            if (request.Kind == OciSourceKinds.Source && os == "linux" && request.ParentCommit != null)
+            if (os == "linux" && request.ParentCommit != null)
             {
+                var parentTag = request.Kind == OciSourceKinds.Lfs ? $"{request.ParentCommit}-{os}-lfs" : $"{request.ParentCommit}-{os}";
                 var parent = await db.OciManifests.AsNoTracking()
-                    .SingleOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Tag == $"{request.ParentCommit}-{os}", token)
+                    .SingleOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Tag == parentTag, token)
                     .ConfigureAwait(false);
                 var parentLayers = parent == null ? null : await LoadLayersAsync(repositoryId, parent, token).ConfigureAwait(false);
                 activity?.SetTag("oci.parent.found", parentLayers != null);
@@ -902,21 +903,42 @@ namespace Estranged.Lfs.Registry
                 chain = new Chain(grouped.Count, 0, entries.Sum(e => e.Size), 0);
             }
 
-            var diffIds = descriptors.Select(d => d.Digest).ToList();
+            var labels = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                [OciSourceLabels.BaseLayers] = chain.BaseLayers.ToString(CultureInfo.InvariantCulture),
+                [OciSourceLabels.DeltaDepth] = chain.DeltaDepth.ToString(CultureInfo.InvariantCulture),
+                [OciSourceLabels.BaseBytes] = chain.BaseBytes.ToString(CultureInfo.InvariantCulture),
+                [OciSourceLabels.DeltaBytes] = chain.DeltaBytes.ToString(CultureInfo.InvariantCulture),
+            };
+            var document = ImageDocument(repositoryId, tag, request.CommitSha, os, descriptors, labels, now);
+            db.OciManifests.Add(document);
+            var manifestDigest = document.Digest;
+            var configDigest = document.ConfigDigest;
+            await db.SaveChangesAsync(token).ConfigureAwait(false);
+            var reusedCount = descriptors.Count(d => d.Reused);
+            var totalBytes = descriptors.Sum(d => d.Size);
+            var hashedBytes = descriptors.Where(d => !d.Reused).Sum(d => d.Size);
+            activity?.SetTag("oci.manifest.digest", manifestDigest);
+            activity?.SetTag("oci.delta.depth", chain.DeltaDepth);
+            activity?.SetTag("oci.layers.total", descriptors.Count);
+            activity?.SetTag("oci.layers.reused", reusedCount);
+            activity?.SetTag("oci.layers.hashed", descriptors.Count - reusedCount);
+            activity?.SetTag("oci.layers.total_bytes", totalBytes);
+            activity?.SetTag("oci.layers.hashed_bytes", hashedBytes);
+            return new OciManifestResult(tag, manifestDigest, configDigest, descriptors.ToArray());
+        }
+
+        private static OciSourceManifest ImageDocument(Guid repositoryId, string tag, string commit, string os,
+            IReadOnlyList<OciLayerDescriptor> descriptors, SortedDictionary<string, string> labels, DateTime now)
+        {
             var configObj = new
             {
                 architecture = "amd64",
                 os,
-                rootfs = new { type = "layers", diff_ids = diffIds },
+                rootfs = new { type = "layers", diff_ids = descriptors.Select(d => d.Digest).ToList() },
                 config = new
                 {
-                    Labels = new SortedDictionary<string, string>(StringComparer.Ordinal)
-                    {
-                        [OciSourceLabels.BaseLayers] = chain.BaseLayers.ToString(CultureInfo.InvariantCulture),
-                        [OciSourceLabels.DeltaDepth] = chain.DeltaDepth.ToString(CultureInfo.InvariantCulture),
-                        [OciSourceLabels.BaseBytes] = chain.BaseBytes.ToString(CultureInfo.InvariantCulture),
-                        [OciSourceLabels.DeltaBytes] = chain.DeltaBytes.ToString(CultureInfo.InvariantCulture),
-                    },
+                    Labels = labels
                 },
             };
             var configJson = JsonSerializer.Serialize(configObj);
@@ -943,31 +965,51 @@ namespace Estranged.Lfs.Registry
             var manifestJson = JsonSerializer.Serialize(manifestObj);
             var manifestDigest = OciVirtualTar.Sha256Prefixed(manifestJson);
 
-            db.OciManifests.Add(new OciSourceManifest
+            return new OciSourceManifest
             {
                 RepositoryId = repositoryId,
                 Tag = tag,
-                CommitSha = request.CommitSha,
+                CommitSha = commit,
                 Os = os,
                 Digest = manifestDigest,
                 ConfigDigest = configDigest,
                 ConfigJson = configJson,
                 ManifestJson = manifestJson,
                 CreatedAt = now,
-            });
+            };
+        }
 
-            await db.SaveChangesAsync(token).ConfigureAwait(false);
-            var reusedCount = descriptors.Count(d => d.Reused);
-            var totalBytes = descriptors.Sum(d => d.Size);
-            var hashedBytes = descriptors.Where(d => !d.Reused).Sum(d => d.Size);
-            activity?.SetTag("oci.manifest.digest", manifestDigest);
-            activity?.SetTag("oci.delta.depth", chain.DeltaDepth);
-            activity?.SetTag("oci.layers.total", descriptors.Count);
-            activity?.SetTag("oci.layers.reused", reusedCount);
-            activity?.SetTag("oci.layers.hashed", descriptors.Count - reusedCount);
-            activity?.SetTag("oci.layers.total_bytes", totalBytes);
-            activity?.SetTag("oci.layers.hashed_bytes", hashedBytes);
-            return new OciManifestResult(tag, manifestDigest, configDigest, descriptors.ToArray());
+        public async Task<OciSourceManifest> ComposeLinuxAsync(Guid id, string commit,
+            IReadOnlyList<OciLayerDescriptor> verifiedGitLayers, CancellationToken token)
+        {
+            ValidateCommit(commit, nameof(commit));
+            var lfs = await GetManifestAsync(id, $"{commit}-linux-lfs", token).ConfigureAwait(false);
+            if (lfs == null) throw new ArgumentException("Register the commit's LFS tree first.");
+            var virtualLayers = await LoadLayersAsync(id, lfs, token).ConfigureAwait(false);
+            if (virtualLayers == null) throw new InvalidOperationException("Missing registered virtual layer.");
+            var tag = $"{commit}-linux-composed";
+            var descriptors = virtualLayers.Select(Reuse).Concat(verifiedGitLayers).ToArray();
+            var document = ImageDocument(id, tag, commit, "linux", descriptors, new SortedDictionary<string, string>(), DateTime.UtcNow);
+            var existing = await GetManifestAsync(id, tag, token).ConfigureAwait(false);
+            if (existing != null)
+            {
+                if (existing.Digest != document.Digest) throw new OciManifestConflictException(tag);
+                return existing;
+            }
+            db.OciManifests.Add(document);
+            try
+            {
+                await db.SaveChangesAsync(token).ConfigureAwait(false);
+            }
+            catch (DbUpdateException e) when (e.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
+            {
+                db.Entry(document).State = EntityState.Detached;
+                var winner = await GetManifestAsync(id, tag, token).ConfigureAwait(false);
+                if (winner == null) throw;
+                if (winner.Digest != document.Digest) throw new OciManifestConflictException(tag);
+                return winner;
+            }
+            return document;
         }
 
         public Task<OciSourceManifest> GetManifestAsync(Guid repositoryId, string reference, CancellationToken token)
