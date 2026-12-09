@@ -319,6 +319,8 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
         var service = new OciSourceService(db);
         var tree = BaseTree();
         var lfs = await Register(service, '1', null, tree, OciSourceKinds.Lfs);
+        foreach (var layer in lfs.Layers)
+            Assert.Equal(OciTarFormat.Aligned, (await service.GetLayerAsync(repositoryId, layer.Digest, default)).TarFormat);
         var child = await Register(service, '2', '1', tree.Append(File("asset", "a")).ToArray(), OciSourceKinds.Lfs);
         Assert.Equal(lfs.Layers.Select(l => l.Digest), child.Layers.Take(lfs.Layers.Length).Select(l => l.Digest));
         var git = new OciLayerDescriptor(OciVirtualTar.LayerMediaType, "sha256:" + new string('a', 64), 1024, "git", true);

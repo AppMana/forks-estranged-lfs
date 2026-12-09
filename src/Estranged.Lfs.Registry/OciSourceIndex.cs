@@ -784,10 +784,9 @@ namespace Estranged.Lfs.Registry
             new(layer.MediaType, layer.Digest, layer.Size, layer.BucketKey, Reused: true);
 
         private async Task<OciLayerDescriptor> LayerAsync(
-            Guid repositoryId, string os, string bucketKey, IReadOnlyList<OciSourceEntry> entries, IObjectStreamReader blobs, DateTime now, CancellationToken token)
+            Guid repositoryId, string os, string bucketKey, IReadOnlyList<OciSourceEntry> entries, IObjectStreamReader blobs, DateTime now, OciTarFormat format, CancellationToken token)
         {
             var canonicalJson = OciVirtualTar.CanonicalEntriesJson(entries);
-            var format = policy.TarFormat;
             // Legacy hashes keep their original form so existing layers are still found.
             var entriesHash = OciVirtualTar.Sha256Prefixed(format == OciTarFormat.Legacy
                 ? $"{os}:{canonicalJson}"
@@ -847,6 +846,8 @@ namespace Estranged.Lfs.Registry
                 OciSourceTree.ValidateRequestEntry(raw);
                 return raw with { Path = OciVirtualTar.NormalizeRelativePath(raw.Path) };
             }).ToArray();
+            var alignLfs = os == "linux" && request.Kind == OciSourceKinds.Lfs;
+            var format = alignLfs ? OciTarFormat.Aligned : policy.TarFormat;
             if (entries.Length == 0 && request.Kind != OciSourceKinds.Lfs) throw new ArgumentException("At least one entry is required.", nameof(request));
             OciSourceTree.ValidateTree(entries);
 
@@ -880,7 +881,7 @@ namespace Estranged.Lfs.Registry
                     .ConfigureAwait(false);
                 var parentLayers = parent == null ? null : await LoadLayersAsync(repositoryId, parent, token).ConfigureAwait(false);
                 activity?.SetTag("oci.parent.found", parentLayers != null);
-                if (parentLayers != null)
+                if (parentLayers != null && (!alignLfs || parentLayers.All(l => l.TarFormat == format)))
                 {
                     var parentTree = TreeOf(parentLayers);
                     var parentChain = ReadChain(parent.ConfigJson, parentLayers, parentTree);
@@ -898,7 +899,7 @@ namespace Estranged.Lfs.Registry
                              parentChain.DeltaBytes + deltaBytes <= policy.MaxDeltaFraction * parentChain.BaseBytes)
                     {
                         descriptors.AddRange(parentLayers.Select(Reuse));
-                        descriptors.Add(await LayerAsync(repositoryId, os, OciSourceTree.DeltaBucket, delta, blobs, now, token).ConfigureAwait(false));
+                        descriptors.Add(await LayerAsync(repositoryId, os, OciSourceTree.DeltaBucket, delta, blobs, now, format, token).ConfigureAwait(false));
                         chain = parentChain with { DeltaDepth = parentChain.DeltaDepth + 1, DeltaBytes = parentChain.DeltaBytes + deltaBytes };
                     }
                     else
@@ -926,7 +927,7 @@ namespace Estranged.Lfs.Registry
                     list.Add(entry with { BucketKey = bucketKey });
                 }
                 foreach (var (bucketKey, bucketEntries) in grouped)
-                    descriptors.Add(await LayerAsync(repositoryId, os, bucketKey, bucketEntries, blobs, now, token).ConfigureAwait(false));
+                    descriptors.Add(await LayerAsync(repositoryId, os, bucketKey, bucketEntries, blobs, now, format, token).ConfigureAwait(false));
                 chain = new Chain(grouped.Count, 0, entries.Sum(e => e.Size), 0);
             }
 
