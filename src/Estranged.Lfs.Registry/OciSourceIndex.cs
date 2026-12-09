@@ -49,11 +49,44 @@ namespace Estranged.Lfs.Registry
         bool IsWhiteout = false,
         string BucketKey = null);
 
+    /// <summary>
+    /// A commit's full tree. Kind says what the tree holds: <see cref="OciSourceKinds.Source"/> for every file of
+    /// the commit, tagged &lt;commit&gt;-&lt;os&gt;, or <see cref="OciSourceKinds.Lfs"/> for its Git LFS files
+    /// only, tagged &lt;commit&gt;-&lt;os&gt;-lfs. ParentCommit is the commit's first parent: a Linux source
+    /// manifest of a commit whose parent has one is the parent's layers plus one layer of the changes.
+    /// </summary>
     public sealed record OciManifestRequest(
         string CommitSha,
         string Os,
         OciSourceEntry[] Entries,
-        int BucketCount = 16);
+        int BucketCount = 16,
+        string ParentCommit = null,
+        string Kind = null);
+
+    public static class OciSourceKinds
+    {
+        public const string Source = "source";
+        public const string Lfs = "lfs";
+    }
+
+    /// <summary>Image config labels that record how a source manifest was built.</summary>
+    public static class OciSourceLabels
+    {
+        /// <summary>Layers of the baked base at the bottom of the manifest.</summary>
+        public const string BaseLayers = "org.estranged.lfs.source.base-layers";
+        /// <summary>Delta layers on top of the base; 0 for a baked manifest.</summary>
+        public const string DeltaDepth = "org.estranged.lfs.source.delta-depth";
+        /// <summary>File bytes of the baked base.</summary>
+        public const string BaseBytes = "org.estranged.lfs.source.base-bytes";
+        /// <summary>File bytes of all delta layers together.</summary>
+        public const string DeltaBytes = "org.estranged.lfs.source.delta-bytes";
+    }
+
+    /// <summary>
+    /// When a delta chain is baked again: past MaxDeltaDepth delta layers, or when the delta layers' file bytes
+    /// exceed MaxDeltaFraction of the base's, since superseded and deleted files stay in the layers below.
+    /// </summary>
+    public sealed record OciSourcePolicy(int MaxDeltaDepth = 32, double MaxDeltaFraction = 0.5);
 
     public sealed record OciLayerDescriptor(
         string MediaType,
@@ -382,12 +415,227 @@ namespace Estranged.Lfs.Registry
         }
     }
 
+    /// <summary>
+    /// A commit's tree as path to file entry, and the overlay layer that turns one tree into another: the files
+    /// added or modified, a whiteout for each deleted path whose directory survives (one for a deleted directory),
+    /// and an opaque marker for a surviving directory that keeps none of its files and loses some.
+    /// </summary>
+    public static class OciSourceTree
+    {
+        /// <summary>Entry name of an opaque directory marker; the tar holds it as .wh..wh..opq.</summary>
+        public const string OpaqueMarker = ".wh..opq";
+        public const string DeltaBucket = "delta";
+
+        public static void ValidateRequestEntry(OciSourceEntry entry)
+        {
+            if (entry.IsWhiteout) throw new ArgumentException($"Entries are files; the registry writes whiteouts: {entry.Path}", nameof(entry));
+            var path = OciVirtualTar.NormalizeRelativePath(entry.Path);
+            if (path.Split('/').Any(s => s.StartsWith(".wh.", StringComparison.Ordinal)))
+                throw new ArgumentException($"Overlay reads files named .wh.* as whiteouts: {entry.Path}", nameof(entry));
+            OciVirtualTar.ValidateOid(entry.Oid);
+        }
+
+        /// <summary>Rejects a tree that lists a path twice or uses a file's path as a directory.</summary>
+        public static void ValidateTree(IReadOnlyCollection<OciSourceEntry> entries)
+        {
+            var files = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var e in entries)
+                if (!files.Add(e.Path)) throw new ArgumentException($"Entry path is listed twice: {e.Path}", nameof(entries));
+            foreach (var e in entries)
+                foreach (var ancestor in Ancestors(e.Path))
+                    if (files.Contains(ancestor)) throw new ArgumentException($"Entry path is both a file and a directory: {ancestor}", nameof(entries));
+        }
+
+        public static Dictionary<string, OciSourceEntry> Build(IEnumerable<IEnumerable<OciSourceEntry>> layers)
+        {
+            var tree = new Dictionary<string, OciSourceEntry>(StringComparer.Ordinal);
+            foreach (var layer in layers) Apply(tree, layer);
+            return tree;
+        }
+
+        public static bool SameTree(IReadOnlyDictionary<string, OciSourceEntry> tree, IReadOnlyCollection<OciSourceEntry> entries) =>
+            tree.Count == entries.Count && entries.All(e => tree.TryGetValue(e.Path, out var t) && SameFile(t, e));
+
+        public static bool SameFile(OciSourceEntry a, OciSourceEntry b) =>
+            a.Oid == b.Oid && a.Size == b.Size && Mode(a) == Mode(b);
+
+        private static string Mode(OciSourceEntry e) => string.IsNullOrWhiteSpace(e.Mode) ? "0644" : e.Mode.Trim();
+
+        private static IEnumerable<string> Ancestors(string path)
+        {
+            for (var i = path.IndexOf('/'); i > 0; i = path.IndexOf('/', i + 1)) yield return path[..i];
+        }
+
+        private static bool Under(string path, string directory) =>
+            path.Length > directory.Length && path[directory.Length] == '/' && path.StartsWith(directory, StringComparison.Ordinal);
+
+        /// <summary>Applies one layer's entries to a tree, as overlay stacks the layer on the ones below.</summary>
+        public static void Apply(Dictionary<string, OciSourceEntry> tree, IEnumerable<OciSourceEntry> layer)
+        {
+            var entries = layer.ToArray();
+            foreach (var e in entries.Where(e => e.IsWhiteout))
+            {
+                var opaque = e.Path == OpaqueMarker || e.Path.EndsWith("/" + OpaqueMarker, StringComparison.Ordinal);
+                var target = opaque ? (e.Path == OpaqueMarker ? "" : e.Path[..^(OpaqueMarker.Length + 1)]) : e.Path;
+                foreach (var path in tree.Keys.Where(p => (!opaque && p == target) || (target.Length == 0 ? opaque : Under(p, target))).ToArray())
+                    tree.Remove(path);
+            }
+            // Directories of the tree so far; a stale extra entry costs only a scan that finds nothing.
+            var directories = new HashSet<string>(tree.Keys.SelectMany(Ancestors), StringComparer.Ordinal);
+            foreach (var e in entries.Where(e => !e.IsWhiteout))
+            {
+                foreach (var ancestor in Ancestors(e.Path))
+                {
+                    tree.Remove(ancestor);
+                    directories.Add(ancestor);
+                }
+                if (directories.Remove(e.Path))
+                    foreach (var path in tree.Keys.Where(p => Under(p, e.Path)).ToArray()) tree.Remove(path);
+                tree[e.Path] = e;
+            }
+        }
+
+        /// <summary>The layer that turns the parent's tree into the child's.</summary>
+        public static List<OciSourceEntry> Delta(IReadOnlyDictionary<string, OciSourceEntry> parent, IReadOnlyCollection<OciSourceEntry> child)
+        {
+            var childFiles = child.ToDictionary(e => e.Path, StringComparer.Ordinal);
+            var childDirs = new HashSet<string>(child.SelectMany(e => Ancestors(e.Path)), StringComparer.Ordinal);
+            var unchanged = new HashSet<string>(child.Where(c => parent.TryGetValue(c.Path, out var p) && SameFile(p, c)).Select(c => c.Path), StringComparer.Ordinal);
+            var deleted = parent.Keys.Where(p => !childFiles.ContainsKey(p)).OrderBy(p => p, StringComparer.Ordinal).ToArray();
+
+            // A surviving directory that keeps none of its files and loses some is replaced: one opaque marker
+            // hides everything below it, and the child's files under it are all in the layer already.
+            var keepsFile = new HashSet<string>(StringComparer.Ordinal);
+            var losesFile = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var path in parent.Keys)
+            {
+                var kept = unchanged.Contains(path);
+                var lost = !childFiles.ContainsKey(path);
+                foreach (var ancestor in Ancestors(path))
+                {
+                    if (kept) keepsFile.Add(ancestor);
+                    if (lost) losesFile.Add(ancestor);
+                }
+            }
+            var opaque = new List<string>();
+            foreach (var directory in losesFile.Where(d => childDirs.Contains(d) && !keepsFile.Contains(d))
+                         .OrderBy(d => d.Count(c => c == '/')).ThenBy(d => d, StringComparer.Ordinal))
+            {
+                if (opaque.Any(o => Under(directory, o))) continue;
+                opaque.Add(directory);
+            }
+
+            var whiteouts = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var path in deleted)
+            {
+                if (opaque.Any(o => Under(path, o))) continue;
+                foreach (var prefix in Ancestors(path).Append(path))
+                {
+                    // A file in the child at this path hides the parent's directory below it.
+                    if (childFiles.ContainsKey(prefix)) break;
+                    if (childDirs.Contains(prefix)) continue;
+                    whiteouts.Add(prefix);
+                    break;
+                }
+            }
+
+            return child.Where(c => !unchanged.Contains(c.Path))
+                .Concat(whiteouts.Select(w => new OciSourceEntry(w, null, 0, IsWhiteout: true)))
+                .Concat(opaque.Select(o => new OciSourceEntry($"{o}/{OpaqueMarker}", null, 0, IsWhiteout: true)))
+                .OrderBy(e => e.Path, StringComparer.Ordinal)
+                .ToList();
+        }
+    }
+
     public sealed class OciSourceService
     {
         public static readonly ActivitySource Telemetry = new("Estranged.Lfs.Oci");
         private readonly RepositoryDbContext db;
+        private readonly OciSourcePolicy policy;
 
-        public OciSourceService(RepositoryDbContext db) => this.db = db;
+        public OciSourceService(RepositoryDbContext db, OciSourcePolicy policy = null)
+        {
+            this.db = db;
+            this.policy = policy ?? new OciSourcePolicy();
+        }
+
+        private static void ValidateCommit(string commit, string name)
+        {
+            if (string.IsNullOrWhiteSpace(commit) || commit.Length > 64 ||
+                commit.Any(c => !char.IsLetterOrDigit(c) && c != '-' && c != '_'))
+                throw new ArgumentException($"Invalid {name}.", name);
+        }
+
+        private sealed record Chain(int BaseLayers, int DeltaDepth, long BaseBytes, long DeltaBytes);
+
+        private static Chain ReadChain(string configJson, OciSourceLayer[] layers, IReadOnlyDictionary<string, OciSourceEntry> tree)
+        {
+            using var config = JsonDocument.Parse(configJson);
+            string Label(string name) =>
+                config.RootElement.TryGetProperty("config", out var c) && c.ValueKind == JsonValueKind.Object &&
+                c.TryGetProperty("Labels", out var l) && l.ValueKind == JsonValueKind.Object &&
+                l.TryGetProperty(name, out var v) ? v.GetString() : null;
+            var depth = Label(OciSourceLabels.DeltaDepth);
+            // A manifest registered before delta layers is a baked base of all its layers.
+            if (depth == null) return new Chain(layers.Length, 0, tree.Values.Sum(e => e.Size), 0);
+            return new Chain(
+                int.Parse(Label(OciSourceLabels.BaseLayers), CultureInfo.InvariantCulture),
+                int.Parse(depth, CultureInfo.InvariantCulture),
+                long.Parse(Label(OciSourceLabels.BaseBytes), CultureInfo.InvariantCulture),
+                long.Parse(Label(OciSourceLabels.DeltaBytes), CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>The manifest's layer rows in manifest order, or null when one is missing.</summary>
+        private async Task<OciSourceLayer[]> LoadLayersAsync(Guid repositoryId, OciSourceManifest manifest, CancellationToken token)
+        {
+            using var document = JsonDocument.Parse(manifest.ManifestJson);
+            var digests = document.RootElement.GetProperty("layers").EnumerateArray().Select(l => l.GetProperty("digest").GetString()).ToArray();
+            var rows = await db.OciLayers.AsNoTracking()
+                .Where(x => x.RepositoryId == repositoryId && digests.Contains(x.Digest))
+                .ToDictionaryAsync(x => x.Digest, token)
+                .ConfigureAwait(false);
+            return digests.All(rows.ContainsKey) ? digests.Select(d => rows[d]).ToArray() : null;
+        }
+
+        private static Dictionary<string, OciSourceEntry> TreeOf(IEnumerable<OciSourceLayer> layers) =>
+            OciSourceTree.Build(layers.Select(l => OciVirtualTar.DeserializeEntries(l.EntriesJson)));
+
+        private static OciLayerDescriptor Reuse(OciSourceLayer layer) =>
+            new(layer.MediaType, layer.Digest, layer.Size, layer.BucketKey, Reused: true);
+
+        private async Task<OciLayerDescriptor> LayerAsync(
+            Guid repositoryId, string os, string bucketKey, IReadOnlyList<OciSourceEntry> entries, IObjectStreamReader blobs, DateTime now, CancellationToken token)
+        {
+            var canonicalJson = OciVirtualTar.CanonicalEntriesJson(entries);
+            var entriesHash = OciVirtualTar.Sha256Prefixed($"{os}:{canonicalJson}");
+
+            var existing = await db.OciLayers
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Os == os && x.EntriesHash == entriesHash, token)
+                .ConfigureAwait(false);
+            if (existing != null) return Reuse(existing);
+
+            var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, os, blobs, token).ConfigureAwait(false);
+            var byDigest = await db.OciLayers
+                .FindAsync(new object[] { repositoryId, digest }, token)
+                .ConfigureAwait(false);
+            if (byDigest == null)
+            {
+                db.OciLayers.Add(new OciSourceLayer
+                {
+                    RepositoryId = repositoryId,
+                    Digest = digest,
+                    Os = os,
+                    BucketKey = bucketKey,
+                    EntriesHash = entriesHash,
+                    Size = size,
+                    MediaType = OciVirtualTar.LayerMediaType,
+                    EntriesJson = canonicalJson,
+                    CreatedAt = now,
+                });
+            }
+            return new OciLayerDescriptor(OciVirtualTar.LayerMediaType, digest, size, bucketKey, Reused: false);
+        }
 
         public async Task<OciManifestResult> RegisterManifestAsync(
             Guid repositoryId,
@@ -398,87 +646,121 @@ namespace Estranged.Lfs.Registry
             using var activity = Telemetry.StartActivity("oci.register_manifest", ActivityKind.Server);
             activity?.SetTag("lfs.repository.id", repositoryId.ToString("D"));
             activity?.SetTag("oci.commit_sha", request?.CommitSha);
+            activity?.SetTag("oci.parent_commit", request?.ParentCommit);
             activity?.SetTag("oci.os", request?.Os);
+            activity?.SetTag("oci.kind", request?.Kind);
             activity?.SetTag("appmana.sampling.reason", "network_trace");
             if (request == null) throw new ArgumentNullException(nameof(request));
-            if (string.IsNullOrWhiteSpace(request.CommitSha) || request.CommitSha.Length > 64 ||
-                request.CommitSha.Any(c => !char.IsLetterOrDigit(c) && c != '-' && c != '_'))
-                throw new ArgumentException("Invalid commitSha.", nameof(request));
+            ValidateCommit(request.CommitSha, "commitSha");
+            if (request.ParentCommit != null) ValidateCommit(request.ParentCommit, "parentCommit");
+            if (request.Kind != OciSourceKinds.Source && request.Kind != OciSourceKinds.Lfs)
+                throw new ArgumentException($"Kind must be '{OciSourceKinds.Source}' or '{OciSourceKinds.Lfs}'.", nameof(request));
 
             var os = OciVirtualTar.NormalizeOs(request.Os);
-            var entries = request.Entries ?? Array.Empty<OciSourceEntry>();
+            var entries = (request.Entries ?? Array.Empty<OciSourceEntry>()).Select(raw =>
+            {
+                OciSourceTree.ValidateRequestEntry(raw);
+                return raw with { Path = OciVirtualTar.NormalizeRelativePath(raw.Path) };
+            }).ToArray();
             if (entries.Length == 0) throw new ArgumentException("At least one entry is required.", nameof(request));
+            OciSourceTree.ValidateTree(entries);
 
-            var bucketCount = request.BucketCount <= 0 ? 16 : request.BucketCount;
-            var grouped = new SortedDictionary<string, List<OciSourceEntry>>(StringComparer.Ordinal);
-            foreach (var raw in entries)
+            var tag = request.Kind == OciSourceKinds.Lfs ? $"{request.CommitSha}-{os}-lfs" : $"{request.CommitSha}-{os}";
+            activity?.SetTag("oci.manifest.tag", tag);
+            var existingManifest = await db.OciManifests
+                .FindAsync(new object[] { repositoryId, tag }, token)
+                .ConfigureAwait(false);
+            if (existingManifest != null)
             {
-                var normPath = OciVirtualTar.NormalizeRelativePath(raw.Path);
-                if (!raw.IsWhiteout) OciVirtualTar.ValidateOid(raw.Oid);
-                var bucketKey = string.IsNullOrWhiteSpace(raw.BucketKey)
-                    ? OciVirtualTar.AssignBucket(normPath, bucketCount)
-                    : raw.BucketKey.Trim();
-                if (!grouped.TryGetValue(bucketKey, out var list))
+                // A commit's tree does not change, so its manifest is kept, and with it the layers builders hold.
+                var existingLayers = await LoadLayersAsync(repositoryId, existingManifest, token).ConfigureAwait(false);
+                if (existingLayers != null && OciSourceTree.SameTree(TreeOf(existingLayers), entries))
                 {
-                    list = new List<OciSourceEntry>();
-                    grouped[bucketKey] = list;
+                    activity?.SetTag("oci.manifest.digest", existingManifest.Digest);
+                    activity?.SetTag("oci.manifest.kept", true);
+                    activity?.SetTag("oci.layers.total", existingLayers.Length);
+                    activity?.SetTag("oci.layers.reused", existingLayers.Length);
+                    return new OciManifestResult(tag, existingManifest.Digest, existingManifest.ConfigDigest, existingLayers.Select(Reuse).ToArray());
                 }
-                list.Add(raw with { Path = normPath, BucketKey = bucketKey });
             }
 
-            var descriptors = new List<OciLayerDescriptor>(grouped.Count);
-            var diffIds = new List<string>(grouped.Count);
             var now = DateTime.UtcNow;
+            var descriptors = new List<OciLayerDescriptor>();
+            Chain chain = null;
 
-            foreach (var (bucketKey, bucketEntries) in grouped)
+            if (request.Kind == OciSourceKinds.Source && os == "linux" && request.ParentCommit != null)
             {
-                var canonicalJson = OciVirtualTar.CanonicalEntriesJson(bucketEntries);
-                var entriesHash = OciVirtualTar.Sha256Prefixed($"{os}:{canonicalJson}");
-
-                var existing = await db.OciLayers
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Os == os && x.EntriesHash == entriesHash, token)
+                var parent = await db.OciManifests.AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Tag == $"{request.ParentCommit}-{os}", token)
                     .ConfigureAwait(false);
-
-                if (existing != null)
+                var parentLayers = parent == null ? null : await LoadLayersAsync(repositoryId, parent, token).ConfigureAwait(false);
+                activity?.SetTag("oci.parent.found", parentLayers != null);
+                if (parentLayers != null)
                 {
-                    descriptors.Add(new OciLayerDescriptor(existing.MediaType, existing.Digest, existing.Size, existing.BucketKey, Reused: true));
-                    diffIds.Add(existing.Digest);
-                    continue;
-                }
-
-                var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(bucketEntries, os, blobs, token).ConfigureAwait(false);
-
-                var byDigest = await db.OciLayers
-                    .FindAsync(new object[] { repositoryId, digest }, token)
-                    .ConfigureAwait(false);
-
-                if (byDigest == null)
-                {
-                    db.OciLayers.Add(new OciSourceLayer
+                    var parentTree = TreeOf(parentLayers);
+                    var parentChain = ReadChain(parent.ConfigJson, parentLayers, parentTree);
+                    var delta = OciSourceTree.Delta(parentTree, entries)
+                        .Select(e => e with { BucketKey = OciSourceTree.DeltaBucket }).ToList();
+                    var deltaBytes = delta.Where(e => !e.IsWhiteout).Sum(e => e.Size);
+                    activity?.SetTag("oci.delta.entries", delta.Count);
+                    activity?.SetTag("oci.delta.bytes", deltaBytes);
+                    if (delta.Count == 0)
                     {
-                        RepositoryId = repositoryId,
-                        Digest = digest,
-                        Os = os,
-                        BucketKey = bucketKey,
-                        EntriesHash = entriesHash,
-                        Size = size,
-                        MediaType = OciVirtualTar.LayerMediaType,
-                        EntriesJson = canonicalJson,
-                        CreatedAt = now,
-                    });
+                        descriptors.AddRange(parentLayers.Select(Reuse));
+                        chain = parentChain;
+                    }
+                    else if (parentChain.DeltaDepth + 1 <= policy.MaxDeltaDepth &&
+                             parentChain.DeltaBytes + deltaBytes <= policy.MaxDeltaFraction * parentChain.BaseBytes)
+                    {
+                        descriptors.AddRange(parentLayers.Select(Reuse));
+                        descriptors.Add(await LayerAsync(repositoryId, os, OciSourceTree.DeltaBucket, delta, blobs, now, token).ConfigureAwait(false));
+                        chain = parentChain with { DeltaDepth = parentChain.DeltaDepth + 1, DeltaBytes = parentChain.DeltaBytes + deltaBytes };
+                    }
+                    else
+                    {
+                        activity?.SetTag("oci.rebaked", true);
+                    }
                 }
-
-                descriptors.Add(new OciLayerDescriptor(OciVirtualTar.LayerMediaType, digest, size, bucketKey, Reused: false));
-                diffIds.Add(digest);
             }
 
+            if (chain == null)
+            {
+                // Bake: the whole tree in path-disjoint buckets, so the same tree always gives the same layers.
+                var bucketCount = request.BucketCount <= 0 ? 16 : request.BucketCount;
+                var grouped = new SortedDictionary<string, List<OciSourceEntry>>(StringComparer.Ordinal);
+                foreach (var entry in entries)
+                {
+                    var bucketKey = string.IsNullOrWhiteSpace(entry.BucketKey)
+                        ? OciVirtualTar.AssignBucket(entry.Path, bucketCount)
+                        : entry.BucketKey.Trim();
+                    if (!grouped.TryGetValue(bucketKey, out var list))
+                    {
+                        list = new List<OciSourceEntry>();
+                        grouped[bucketKey] = list;
+                    }
+                    list.Add(entry with { BucketKey = bucketKey });
+                }
+                foreach (var (bucketKey, bucketEntries) in grouped)
+                    descriptors.Add(await LayerAsync(repositoryId, os, bucketKey, bucketEntries, blobs, now, token).ConfigureAwait(false));
+                chain = new Chain(grouped.Count, 0, entries.Sum(e => e.Size), 0);
+            }
+
+            var diffIds = descriptors.Select(d => d.Digest).ToList();
             var configObj = new
             {
                 architecture = "amd64",
                 os,
                 rootfs = new { type = "layers", diff_ids = diffIds },
-                config = new { },
+                config = new
+                {
+                    Labels = new SortedDictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        [OciSourceLabels.BaseLayers] = chain.BaseLayers.ToString(CultureInfo.InvariantCulture),
+                        [OciSourceLabels.DeltaDepth] = chain.DeltaDepth.ToString(CultureInfo.InvariantCulture),
+                        [OciSourceLabels.BaseBytes] = chain.BaseBytes.ToString(CultureInfo.InvariantCulture),
+                        [OciSourceLabels.DeltaBytes] = chain.DeltaBytes.ToString(CultureInfo.InvariantCulture),
+                    },
+                },
             };
             var configJson = JsonSerializer.Serialize(configObj);
             var configBytes = Encoding.UTF8.GetBytes(configJson);
@@ -503,11 +785,6 @@ namespace Estranged.Lfs.Registry
             };
             var manifestJson = JsonSerializer.Serialize(manifestObj);
             var manifestDigest = OciVirtualTar.Sha256Prefixed(manifestJson);
-            var tag = $"{request.CommitSha}-{os}";
-
-            var existingManifest = await db.OciManifests
-                .FindAsync(new object[] { repositoryId, tag }, token)
-                .ConfigureAwait(false);
 
             if (existingManifest == null)
             {
@@ -539,8 +816,8 @@ namespace Estranged.Lfs.Registry
             var reusedCount = descriptors.Count(d => d.Reused);
             var totalBytes = descriptors.Sum(d => d.Size);
             var hashedBytes = descriptors.Where(d => !d.Reused).Sum(d => d.Size);
-            activity?.SetTag("oci.manifest.tag", tag);
             activity?.SetTag("oci.manifest.digest", manifestDigest);
+            activity?.SetTag("oci.delta.depth", chain.DeltaDepth);
             activity?.SetTag("oci.layers.total", descriptors.Count);
             activity?.SetTag("oci.layers.reused", reusedCount);
             activity?.SetTag("oci.layers.hashed", descriptors.Count - reusedCount);
