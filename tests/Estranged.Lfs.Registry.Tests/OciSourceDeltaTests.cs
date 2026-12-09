@@ -196,6 +196,35 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
         Assert.Equal(parent.Layers.Length.ToString(), labels.GetProperty(OciSourceLabels.BaseLayers).GetString());
     }
 
+    private async Task<string> ServedDigest(OciSourceLayer layer)
+    {
+        await using var output = new MemoryStream();
+        await OciVirtualTar.WriteLayerAsync(OciVirtualTar.DeserializeEntries(layer.EntriesJson), layer.Os, new Reader(blobs), output, default, layer.TarFormat);
+        return OciVirtualTar.Sha256Prefixed(output.ToArray());
+    }
+
+    // Each layer is served in the format it was registered in, so switching the format changes no existing digest.
+    [Fact]
+    public async Task ALayerIsServedInTheTarFormatItWasRegisteredIn()
+    {
+        await using var db = Db();
+        var tree = BaseTree().Append(File("Assets/big.bin", new string('z', 3 * 4096 + 5))).ToArray();
+        var legacy = await Register(new OciSourceService(db), '1', null, tree);
+        var aligned = new OciSourceService(db, new OciSourcePolicy(TarFormat: OciTarFormat.Aligned));
+        var child = await Register(aligned, '2', '1', tree.Append(File("Assets/new.bin", new string('y', 5000))).ToArray());
+        var rebaked = await Register(aligned, '3', null, tree);
+
+        Assert.Equal(legacy.Layers.Select(l => l.Digest), child.Layers.Take(legacy.Layers.Length).Select(l => l.Digest));
+        Assert.Empty(rebaked.Layers.Select(l => l.Digest).Intersect(legacy.Layers.Select(l => l.Digest)));
+        foreach (var descriptor in child.Layers.Concat(rebaked.Layers))
+        {
+            var layer = await aligned.GetLayerAsync(repositoryId, descriptor.Digest, default);
+            var expected = legacy.Layers.Any(l => l.Digest == descriptor.Digest) ? OciTarFormat.Legacy : OciTarFormat.Aligned;
+            Assert.Equal(expected, layer.TarFormat);
+            Assert.Equal(layer.Digest, await ServedDigest(layer));
+        }
+    }
+
     [Fact]
     public async Task ACommitWhoseParentHasNoManifestIsBaked()
     {
