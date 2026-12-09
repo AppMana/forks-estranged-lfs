@@ -217,6 +217,7 @@ namespace Estranged.Lfs.Registry
             CancellationToken token,
             OciTarFormat format = OciTarFormat.Legacy)
         {
+            using var reads = new StorageReads(Activity.Current);
             var normalizedOs = NormalizeOs(os);
             var ordered = entries
                 .OrderBy(e => e.Path, StringComparer.Ordinal)
@@ -224,7 +225,7 @@ namespace Estranged.Lfs.Registry
                 .ToArray();
             if (format == OciTarFormat.Aligned)
             {
-                await AlignedTar.WriteAsync(ordered, normalizedOs, blobs, output, token).ConfigureAwait(false);
+                await AlignedTar.WriteAsync(ordered, normalizedOs, blobs, output, reads, token).ConfigureAwait(false);
                 return;
             }
 
@@ -280,7 +281,7 @@ namespace Estranged.Lfs.Registry
                 {
                     ValidateOid(entry.Oid);
                     await using var blobStream = await blobs.OpenReadAsync(entry.Oid, token).ConfigureAwait(false);
-                    tarEntry.DataStream = new DeclaredLengthStream(blobStream, entry.Size, relPath);
+                    tarEntry.DataStream = new DeclaredLengthStream(blobStream, entry.Size, relPath, reads);
                     await writer.WriteEntryAsync(tarEntry, token).ConfigureAwait(false);
                 }
             }
@@ -307,7 +308,7 @@ namespace Estranged.Lfs.Registry
             private const int Block = 512;
             private const int Alignment = 4096;
 
-            public static async Task WriteAsync(OciSourceEntry[] ordered, string os, IObjectStreamReader blobs, Stream output, CancellationToken token)
+            public static async Task WriteAsync(OciSourceEntry[] ordered, string os, IObjectStreamReader blobs, Stream output, StorageReads reads, CancellationToken token)
             {
                 long position = 0;
                 async Task Write(byte[] bytes)
@@ -333,7 +334,7 @@ namespace Estranged.Lfs.Registry
                     if (entry.IsWhiteout) continue;
                     ValidateOid(entry.Oid);
                     await using (var blob = await blobs.OpenReadAsync(entry.Oid, token).ConfigureAwait(false))
-                    await using (var data = new DeclaredLengthStream(blob, entry.Size, relPath))
+                    await using (var data = new DeclaredLengthStream(blob, entry.Size, relPath, reads))
                     {
                         await data.CopyToAsync(output, 81920, token).ConfigureAwait(false);
                     }
@@ -429,6 +430,19 @@ namespace Estranged.Lfs.Registry
         /// Presents a forward-only blob as a stream of its manifest size, so the tar header is written before
         /// the data without buffering, and fails when storage holds a different number of bytes.
         /// </summary>
+        private sealed class StorageReads(Activity activity) : IDisposable
+        {
+            public long Opens;
+            public long Bytes;
+            public void Dispose()
+            {
+                if (activity?.IsAllDataRequested != true) return;
+                // A registration can hash several layers on the same span.
+                activity.SetTag("oci.storage.objects_opened", (activity.GetTagItem("oci.storage.objects_opened") as long? ?? 0) + Opens);
+                activity.SetTag("oci.storage.object_bytes_read", (activity.GetTagItem("oci.storage.object_bytes_read") as long? ?? 0) + Bytes);
+            }
+        }
+
         private sealed class DeclaredLengthStream : Stream
         {
             private readonly Stream inner;
@@ -436,12 +450,16 @@ namespace Estranged.Lfs.Registry
             private readonly string path;
             private long position;
 
-            public DeclaredLengthStream(Stream inner, long length, string path)
+            private readonly StorageReads reads;
+
+            public DeclaredLengthStream(Stream inner, long length, string path, StorageReads reads)
             {
                 if (length < 0) throw new InvalidDataException($"Entry '{path}' declares a negative size.");
                 this.inner = inner;
                 this.length = length;
                 this.path = path;
+                this.reads = reads;
+                reads.Opens++;
                 if (length == 0) RequireEnd();
             }
 
@@ -488,15 +506,20 @@ namespace Estranged.Lfs.Registry
                 if (remaining == 0 || buffer.Length == 0) return 0;
                 var read = await inner.ReadAsync(buffer[..(int)Math.Min(buffer.Length, remaining)], cancellationToken).ConfigureAwait(false);
                 if (read == 0) throw Mismatch("fewer");
+                reads.Bytes += read;
                 position += read;
                 if (position == length && await inner.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false) != 0)
+                {
+                    reads.Bytes++;
                     throw Mismatch("more");
+                }
                 return read;
             }
 
             private int Advance(int read)
             {
                 if (read == 0) throw Mismatch("fewer");
+                reads.Bytes += read;
                 position += read;
                 if (position == length) RequireEnd();
                 return read;
@@ -504,7 +527,11 @@ namespace Estranged.Lfs.Registry
 
             private void RequireEnd()
             {
-                if (inner.Read(new byte[1]) != 0) throw Mismatch("more");
+                if (inner.Read(new byte[1]) != 0)
+                {
+                    reads.Bytes++;
+                    throw Mismatch("more");
+                }
             }
 
             private InvalidDataException Mismatch(string relation) =>
