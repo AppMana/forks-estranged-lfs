@@ -155,6 +155,7 @@ public static class RegistryHosting
                     if (reader is IDisposable d) d.Dispose();
                 }
             }
+            catch (OciManifestConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
             catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
         });
 

@@ -307,6 +307,9 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
         var again = await Register(service, '2', null, tree.Append(File("Assets/z.png", "z")).ToArray());
         Assert.Equal(delta.ManifestDigest, again.ManifestDigest);
         Assert.All(again.Layers, l => Assert.True(l.Reused));
+        await Assert.ThrowsAsync<OciManifestConflictException>(() => Register(service, '2', null, tree));
+        Assert.Equal(delta.ManifestDigest, (await service.GetManifestAsync(repositoryId, delta.Tag, default)).Digest);
+        Assert.NotNull(await service.GetManifestAsync(repositoryId, delta.ManifestDigest, default));
     }
 
     [Fact]

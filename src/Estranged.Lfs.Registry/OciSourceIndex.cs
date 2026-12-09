@@ -29,6 +29,11 @@ namespace Estranged.Lfs.Registry
         public DateTime CreatedAt { get; set; }
     }
 
+    public sealed class OciManifestConflictException : Exception
+    {
+        public OciManifestConflictException(string tag) : base($"A different source tree is already registered for {tag}.") { }
+    }
+
     public sealed class OciSourceManifest
     {
         public Guid RepositoryId { get; set; }
@@ -827,14 +832,13 @@ namespace Estranged.Lfs.Registry
             {
                 // A commit's tree does not change, so its manifest is kept, and with it the layers builders hold.
                 var existingLayers = await LoadLayersAsync(repositoryId, existingManifest, token).ConfigureAwait(false);
-                if (existingLayers != null && OciSourceTree.SameTree(TreeOf(existingLayers), entries))
-                {
-                    activity?.SetTag("oci.manifest.digest", existingManifest.Digest);
-                    activity?.SetTag("oci.manifest.kept", true);
-                    activity?.SetTag("oci.layers.total", existingLayers.Length);
-                    activity?.SetTag("oci.layers.reused", existingLayers.Length);
-                    return new OciManifestResult(tag, existingManifest.Digest, existingManifest.ConfigDigest, existingLayers.Select(Reuse).ToArray());
-                }
+                if (existingLayers == null || !OciSourceTree.SameTree(TreeOf(existingLayers), entries))
+                    throw new OciManifestConflictException(tag);
+                activity?.SetTag("oci.manifest.digest", existingManifest.Digest);
+                activity?.SetTag("oci.manifest.kept", true);
+                activity?.SetTag("oci.layers.total", existingLayers.Length);
+                activity?.SetTag("oci.layers.reused", existingLayers.Length);
+                return new OciManifestResult(tag, existingManifest.Digest, existingManifest.ConfigDigest, existingLayers.Select(Reuse).ToArray());
             }
 
             var now = DateTime.UtcNow;
@@ -939,31 +943,18 @@ namespace Estranged.Lfs.Registry
             var manifestJson = JsonSerializer.Serialize(manifestObj);
             var manifestDigest = OciVirtualTar.Sha256Prefixed(manifestJson);
 
-            if (existingManifest == null)
+            db.OciManifests.Add(new OciSourceManifest
             {
-                db.OciManifests.Add(new OciSourceManifest
-                {
-                    RepositoryId = repositoryId,
-                    Tag = tag,
-                    CommitSha = request.CommitSha,
-                    Os = os,
-                    Digest = manifestDigest,
-                    ConfigDigest = configDigest,
-                    ConfigJson = configJson,
-                    ManifestJson = manifestJson,
-                    CreatedAt = now,
-                });
-            }
-            else
-            {
-                existingManifest.CommitSha = request.CommitSha;
-                existingManifest.Os = os;
-                existingManifest.Digest = manifestDigest;
-                existingManifest.ConfigDigest = configDigest;
-                existingManifest.ConfigJson = configJson;
-                existingManifest.ManifestJson = manifestJson;
-                existingManifest.CreatedAt = now;
-            }
+                RepositoryId = repositoryId,
+                Tag = tag,
+                CommitSha = request.CommitSha,
+                Os = os,
+                Digest = manifestDigest,
+                ConfigDigest = configDigest,
+                ConfigJson = configJson,
+                ManifestJson = manifestJson,
+                CreatedAt = now,
+            });
 
             await db.SaveChangesAsync(token).ConfigureAwait(false);
             var reusedCount = descriptors.Count(d => d.Reused);
