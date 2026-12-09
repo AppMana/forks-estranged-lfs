@@ -264,7 +264,7 @@ public sealed class OciSourcePostgresTests : IAsyncLifetime
             {
                 new OciSourceEntry("Assets/a.bin", aOid, aBytes.Length, BucketKey: "base-a"),
                 new OciSourceEntry("Assets/b.bin", bOid, bBytes.Length, BucketKey: "base-b"),
-            }), reader1, default);
+            }, Kind: OciSourceKinds.Source), reader1, default);
 
         Assert.Equal(2, reader1.TotalReads);
         Assert.All(c1.Layers, l => Assert.False(l.Reused));
@@ -277,7 +277,7 @@ public sealed class OciSourcePostgresTests : IAsyncLifetime
             {
                 new OciSourceEntry("Assets/a.bin", aOid, aBytes.Length, BucketKey: "base-a"),
                 new OciSourceEntry("Assets/b.bin", bV2Oid, bV2Bytes.Length, BucketKey: "base-b"),
-            }), reader2, default);
+            }, Kind: OciSourceKinds.Source), reader2, default);
 
         // Only base-b changed; base-a must be reused from PostgreSQL with ZERO S3 reads.
         Assert.Equal(1, reader2.TotalReads);
