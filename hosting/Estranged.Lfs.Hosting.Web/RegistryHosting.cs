@@ -218,7 +218,7 @@ public static class RegistryHosting
             var reader = readerFactory(id.ToString("D"));
             try
             {
-                await OciVirtualTar.WriteLayerAsync(entries, layer.Os, reader, http.Response.Body, http.RequestAborted);
+                await OciVirtualTar.WriteLayerAsync(entries, layer.Os, reader, http.Response.Body, http.RequestAborted, layer.TarFormat);
             }
             finally
             {

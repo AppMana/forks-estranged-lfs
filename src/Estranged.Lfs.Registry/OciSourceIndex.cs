@@ -25,6 +25,7 @@ namespace Estranged.Lfs.Registry
         public long Size { get; set; }
         public string MediaType { get; set; }
         public string EntriesJson { get; set; }
+        public OciTarFormat TarFormat { get; set; }
         public DateTime CreatedAt { get; set; }
     }
 
@@ -86,7 +87,8 @@ namespace Estranged.Lfs.Registry
     /// When a delta chain is baked again: past MaxDeltaDepth delta layers, or when the delta layers' file bytes
     /// exceed MaxDeltaFraction of the base's, since superseded and deleted files stay in the layers below.
     /// </summary>
-    public sealed record OciSourcePolicy(int MaxDeltaDepth = 32, double MaxDeltaFraction = 0.5);
+    /// <param name="TarFormat">The format new layers are written in. Registered layers keep theirs.</param>
+    public sealed record OciSourcePolicy(int MaxDeltaDepth = 32, double MaxDeltaFraction = 0.5, OciTarFormat TarFormat = OciTarFormat.Legacy);
 
     public sealed record OciLayerDescriptor(
         string MediaType,
@@ -100,6 +102,18 @@ namespace Estranged.Lfs.Registry
         string ManifestDigest,
         string ConfigDigest,
         OciLayerDescriptor[] Layers);
+
+    /// <summary>
+    /// How a layer's tar is laid out. Legacy is the System.Formats.Tar PAX layout every existing layer digest was
+    /// computed from. Aligned starts the data of each regular file of at least 4096 bytes on a 4096-byte boundary
+    /// of the tar, padding its PAX header with a comment record, so a node can clone the file's blocks from the
+    /// content store blob instead of writing a second copy.
+    /// </summary>
+    public enum OciTarFormat
+    {
+        Legacy = 0,
+        Aligned = 1,
+    }
 
     public static class OciVirtualTar
     {
@@ -195,13 +209,19 @@ namespace Estranged.Lfs.Registry
             string os,
             IObjectStreamReader blobs,
             Stream output,
-            CancellationToken token)
+            CancellationToken token,
+            OciTarFormat format = OciTarFormat.Legacy)
         {
             var normalizedOs = NormalizeOs(os);
             var ordered = entries
                 .OrderBy(e => e.Path, StringComparer.Ordinal)
                 .ThenBy(e => e.IsWhiteout)
                 .ToArray();
+            if (format == OciTarFormat.Aligned)
+            {
+                await AlignedTar.WriteAsync(ordered, normalizedOs, blobs, output, token).ConfigureAwait(false);
+                return;
+            }
 
             var deterministicPax = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -265,11 +285,139 @@ namespace Estranged.Lfs.Registry
             IReadOnlyList<OciSourceEntry> entries,
             string os,
             IObjectStreamReader blobs,
-            CancellationToken token)
+            CancellationToken token,
+            OciTarFormat format = OciTarFormat.Legacy)
         {
             await using var sink = new HashingNullStream();
-            await WriteLayerAsync(entries, os, blobs, sink, token).ConfigureAwait(false);
+            await WriteLayerAsync(entries, os, blobs, sink, token, format).ConfigureAwait(false);
             return (sink.GetSha256Digest(), sink.BytesWritten);
+        }
+
+        /// <summary>
+        /// Writes the Aligned format: ustar headers, a PAX header only where a path, a size or the alignment
+        /// needs one, mtime 0, owner 0:0, directories 0755, then two zero blocks.
+        /// </summary>
+        private static class AlignedTar
+        {
+            private const int Block = 512;
+            private const int Alignment = 4096;
+
+            public static async Task WriteAsync(OciSourceEntry[] ordered, string os, IObjectStreamReader blobs, Stream output, CancellationToken token)
+            {
+                long position = 0;
+                async Task Write(byte[] bytes)
+                {
+                    await output.WriteAsync(bytes, token).ConfigureAwait(false);
+                    position += bytes.Length;
+                }
+
+                var emittedDirs = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in ordered)
+                {
+                    var relPath = NormalizeRelativePath(entry.Path);
+                    var tarName = FormatTarEntryPath(relPath, os, entry.IsWhiteout);
+                    for (var slash = tarName.IndexOf('/'); slash > 0; slash = tarName.IndexOf('/', slash + 1))
+                    {
+                        var dirName = tarName[..(slash + 1)];
+                        if (emittedDirs.Add(dirName))
+                            foreach (var block in Headers(dirName, '5', "0755", 0, position, align: false)) await Write(block);
+                    }
+                    var size = entry.IsWhiteout ? 0 : entry.Size;
+                    var mode = entry.IsWhiteout ? "0644" : string.IsNullOrWhiteSpace(entry.Mode) ? "0644" : entry.Mode.Trim();
+                    foreach (var block in Headers(tarName, '0', mode, size, position, align: size >= Alignment)) await Write(block);
+                    if (entry.IsWhiteout) continue;
+                    ValidateOid(entry.Oid);
+                    await using (var blob = await blobs.OpenReadAsync(entry.Oid, token).ConfigureAwait(false))
+                    await using (var data = new DeclaredLengthStream(blob, entry.Size, relPath))
+                    {
+                        await data.CopyToAsync(output, 81920, token).ConfigureAwait(false);
+                    }
+                    position += size;
+                    var pad = (Block - (int)(size % Block)) % Block;
+                    if (pad > 0) await Write(new byte[pad]);
+                }
+                await Write(new byte[2 * Block]);
+            }
+
+            private static IEnumerable<byte[]> Headers(string name, char type, string mode, long size, long position, bool align)
+            {
+                var records = new List<(string Key, string Value)>();
+                var nameBytes = Encoding.UTF8.GetBytes(name);
+                var ustarName = nameBytes.Length <= 100 && nameBytes.All(b => b < 0x80);
+                if (!ustarName) records.Add(("path", name));
+                var ustarSize = size <= 0x1FFFFFFFF; // 11 octal digits
+                if (!ustarSize) records.Add(("size", size.ToString(CultureInfo.InvariantCulture)));
+
+                byte[] pax = null;
+                if (records.Count > 0 || align)
+                {
+                    var text = string.Concat(records.Select(r => Record(r.Key, r.Value)));
+                    var length = Encoding.UTF8.GetByteCount(text);
+                    if (align)
+                    {
+                        // The file's data follows the PAX header block, its data blocks and the file's header block.
+                        var minimum = length + Record("comment", "").Length;
+                        var blocks = (minimum + Block - 1) / Block;
+                        while ((position + Block + (long)blocks * Block + Block) % Alignment != 0) blocks++;
+                        text += Padding(blocks * Block - length);
+                        length = blocks * Block;
+                    }
+                    pax = Encoding.UTF8.GetBytes(text);
+                    yield return Ustar("././@PaxHeader", 'x', "0644", length);
+                    var padded = new byte[(pax.Length + Block - 1) / Block * Block];
+                    pax.CopyTo(padded, 0);
+                    for (var i = 0; i < padded.Length; i += Block) yield return padded.AsSpan(i, Block).ToArray();
+                }
+                yield return Ustar(ustarName ? name : Ascii(name), type, mode, ustarSize ? size : 0);
+            }
+
+            private static string Ascii(string name)
+            {
+                var ascii = new string(name.Select(c => c < 0x80 ? c : '_').ToArray());
+                return ascii.Length <= 100 ? ascii : ascii[^100..];
+            }
+
+            private static string Record(string key, string value)
+            {
+                var body = $" {key}={value}\n";
+                var bodyLength = Encoding.UTF8.GetByteCount(body);
+                var length = bodyLength + 1;
+                while (length.ToString(CultureInfo.InvariantCulture).Length + bodyLength != length) length++;
+                return length.ToString(CultureInfo.InvariantCulture) + body;
+            }
+
+            // A comment record of exactly length bytes.
+            private static string Padding(int length)
+            {
+                var empty = Record("comment", "").Length;
+                for (var value = length - empty; value >= 0; value--)
+                {
+                    var record = Record("comment", new string('0', value));
+                    if (record.Length == length) return record;
+                }
+                throw new InvalidOperationException($"No comment record is {length} bytes long.");
+            }
+
+            private static byte[] Ustar(string name, char type, string mode, long size)
+            {
+                var h = new byte[Block];
+                Encoding.ASCII.GetBytes(name).AsSpan(0, Math.Min(100, name.Length)).CopyTo(h);
+                void Octal(int offset, int width, long value) =>
+                    Encoding.ASCII.GetBytes(Convert.ToString(value, 8).PadLeft(width - 1, '0') + "\0").CopyTo(h, offset);
+                Octal(100, 8, Convert.ToInt64(mode, 8) & 0x1FF);
+                Octal(108, 8, 0);
+                Octal(116, 8, 0);
+                Octal(124, 12, size);
+                Octal(136, 12, 0);
+                h[156] = (byte)type;
+                Encoding.ASCII.GetBytes("ustar\0" + "00").CopyTo(h, 257);
+                Octal(329, 8, 0);
+                Octal(337, 8, 0);
+                for (var i = 148; i < 156; i++) h[i] = (byte)' ';
+                var sum = h.Sum(b => (long)b);
+                Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(h, 148);
+                return h;
+            }
         }
 
         /// <summary>
@@ -607,7 +755,11 @@ namespace Estranged.Lfs.Registry
             Guid repositoryId, string os, string bucketKey, IReadOnlyList<OciSourceEntry> entries, IObjectStreamReader blobs, DateTime now, CancellationToken token)
         {
             var canonicalJson = OciVirtualTar.CanonicalEntriesJson(entries);
-            var entriesHash = OciVirtualTar.Sha256Prefixed($"{os}:{canonicalJson}");
+            var format = policy.TarFormat;
+            // Legacy hashes keep their original form so existing layers are still found.
+            var entriesHash = OciVirtualTar.Sha256Prefixed(format == OciTarFormat.Legacy
+                ? $"{os}:{canonicalJson}"
+                : $"{os}:{format.ToString().ToLowerInvariant()}:{canonicalJson}");
 
             var existing = await db.OciLayers
                 .AsNoTracking()
@@ -615,7 +767,7 @@ namespace Estranged.Lfs.Registry
                 .ConfigureAwait(false);
             if (existing != null) return Reuse(existing);
 
-            var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, os, blobs, token).ConfigureAwait(false);
+            var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, os, blobs, token, format).ConfigureAwait(false);
             var byDigest = await db.OciLayers
                 .FindAsync(new object[] { repositoryId, digest }, token)
                 .ConfigureAwait(false);
@@ -631,6 +783,7 @@ namespace Estranged.Lfs.Registry
                     Size = size,
                     MediaType = OciVirtualTar.LayerMediaType,
                     EntriesJson = canonicalJson,
+                    TarFormat = format,
                     CreatedAt = now,
                 });
             }

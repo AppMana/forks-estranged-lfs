@@ -145,6 +145,9 @@ namespace Estranged.Lfs.Registry.Migrations
                     b.Property<long>("Size")
                         .HasColumnType("bigint");
 
+                    b.Property<int>("TarFormat")
+                        .HasColumnType("integer");
+
                     b.HasKey("RepositoryId", "Digest");
 
                     b.HasIndex("RepositoryId", "Os", "EntriesHash");
