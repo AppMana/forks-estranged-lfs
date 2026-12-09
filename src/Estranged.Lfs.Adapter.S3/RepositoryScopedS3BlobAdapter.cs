@@ -147,7 +147,7 @@ namespace Estranged.Lfs.Adapter.S3
         // scoped session inside the granted prefix. Retry with a fresh STS
         // exchange; when that keeps failing, fail the batch retryably, because
         // git-lfs never retries a per-object error.
-        private async Task<SignedBlob> RetryForbiddenAsync(string oid, Func<S3BlobAdapter, CancellationToken, Task<SignedBlob>> operation, CancellationToken token)
+        private async Task<T> RetryForbiddenAsync<T>(string oid, Func<S3BlobAdapter, CancellationToken, Task<T>> operation, CancellationToken token)
         {
             var policy = new TransientRetryPolicy
             {
@@ -203,9 +203,7 @@ namespace Estranged.Lfs.Adapter.S3
         public async Task<Stream> OpenReadAsync(string oid, CancellationToken token)
         {
             ValidateOid(oid);
-            await Adapter(token).ConfigureAwait(false);
-            var activeClient = client ?? throw new UnauthorizedAccessException("No authenticated S3 client for this repository.");
-            var response = await activeClient.GetObjectAsync(bucket, $"{grant.StoragePrefix}{oid}", token).ConfigureAwait(false);
+            var response = await RetryForbiddenAsync(oid, (current, attempt) => current.OpenObjectAsync(oid, attempt), token).ConfigureAwait(false);
             return new OwnedResponseStream(response);
         }
 

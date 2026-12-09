@@ -52,6 +52,18 @@ namespace Estranged.Lfs.Adapter.S3
         /// Throttling, server errors and connection failures from the object
         /// store. Not found, access denied and other client errors are answers.
         /// </summary>
+        internal async Task<GetObjectResponse> OpenObjectAsync(string oid, CancellationToken token)
+        {
+            try
+            {
+                return await client.GetObjectAsync(config.Bucket, config.KeyPrefix + oid, token).ConfigureAwait(false);
+            }
+            catch (AmazonS3Exception ex) when (forbiddenIsTransient && ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                throw new StorageForbiddenException(ex);
+            }
+        }
+
         public static bool IsTransientStorageFailure(Exception exception) => exception switch
         {
             AmazonServiceException service => service.StatusCode == 0 ||

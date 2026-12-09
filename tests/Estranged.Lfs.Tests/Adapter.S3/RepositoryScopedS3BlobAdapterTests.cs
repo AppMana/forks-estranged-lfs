@@ -170,6 +170,27 @@ namespace Estranged.Lfs.Tests.Adapter.S3
         }
 
         [Fact]
+        public async Task RejectedObjectStreamRenewsTheScopedSessionBeforeReturningBytes()
+        {
+            var handler = new StsHandler();
+            using var http = new HttpClient(handler);
+            var attempts = 0;
+            using var adapter = new RepositoryScopedS3BlobAdapter(Grant(), Repo, "lfs", "https://s3.example", "http://sts.example", http,
+                retryPolicy: Fast, clientFactory: (_, config) =>
+                {
+                    var mock = new Mock<IAmazonS3>();
+                    mock.Setup(x => x.Config).Returns(config);
+                    mock.Setup(x => x.GetObjectAsync("lfs", "AppMana/lbxx/" + Oid, It.IsAny<CancellationToken>()))
+                        .Returns(() => ++attempts == 1 ? Task.FromException<GetObjectResponse>(Forbidden()) :
+                            Task.FromResult(new GetObjectResponse { ResponseStream = new System.IO.MemoryStream(new byte[] { 42 }) }));
+                    return mock.Object;
+                });
+            using var stream = await adapter.OpenReadAsync(Oid, CancellationToken.None);
+            Assert.Equal(42, stream.ReadByte());
+            Assert.Equal(2, handler.Calls);
+        }
+
+        [Fact]
         public async Task ScopedForbiddenMetadataIsRetriedWithFreshStorageCredentials()
         {
             var handler = new StsHandler();
