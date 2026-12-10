@@ -67,7 +67,8 @@ namespace Estranged.Lfs.Registry
         OciSourceEntry[] Entries,
         int BucketCount = 16,
         string ParentCommit = null,
-        string Kind = null);
+        string Kind = null,
+        bool ContentTimestamps = false);
 
     public static class OciSourceKinds
     {
@@ -118,6 +119,7 @@ namespace Estranged.Lfs.Registry
     {
         Legacy = 0,
         Aligned = 1,
+        AlignedContentTime = 2,
     }
 
     public static class OciVirtualTar
@@ -223,9 +225,9 @@ namespace Estranged.Lfs.Registry
                 .OrderBy(e => e.Path, StringComparer.Ordinal)
                 .ThenBy(e => e.IsWhiteout)
                 .ToArray();
-            if (format == OciTarFormat.Aligned)
+            if (format is OciTarFormat.Aligned or OciTarFormat.AlignedContentTime)
             {
-                await AlignedTar.WriteAsync(ordered, normalizedOs, blobs, output, reads, token).ConfigureAwait(false);
+                await AlignedTar.WriteAsync(ordered, normalizedOs, blobs, output, reads, format == OciTarFormat.AlignedContentTime, token).ConfigureAwait(false);
                 return;
             }
 
@@ -308,7 +310,7 @@ namespace Estranged.Lfs.Registry
             private const int Block = 512;
             private const int Alignment = 4096;
 
-            public static async Task WriteAsync(OciSourceEntry[] ordered, string os, IObjectStreamReader blobs, Stream output, StorageReads reads, CancellationToken token)
+            public static async Task WriteAsync(OciSourceEntry[] ordered, string os, IObjectStreamReader blobs, Stream output, StorageReads reads, bool contentTime, CancellationToken token)
             {
                 long position = 0;
                 async Task Write(byte[] bytes)
@@ -330,9 +332,10 @@ namespace Estranged.Lfs.Registry
                     }
                     var size = entry.IsWhiteout ? 0 : entry.Size;
                     var mode = entry.IsWhiteout ? "0644" : string.IsNullOrWhiteSpace(entry.Mode) ? "0644" : entry.Mode.Trim();
-                    foreach (var block in Headers(tarName, '0', mode, size, position, align: size >= Alignment)) await Write(block);
+                    if (!entry.IsWhiteout) ValidateOid(entry.Oid);
+                    var timestamp = contentTime && !entry.IsWhiteout ? entry.Oid : null;
+                    foreach (var block in Headers(tarName, '0', mode, size, position, align: size >= Alignment, contentOid: timestamp)) await Write(block);
                     if (entry.IsWhiteout) continue;
-                    ValidateOid(entry.Oid);
                     await using (var blob = await blobs.OpenReadAsync(entry.Oid, token).ConfigureAwait(false))
                     await using (var data = new DeclaredLengthStream(blob, entry.Size, relPath, reads))
                     {
@@ -345,9 +348,17 @@ namespace Estranged.Lfs.Registry
                 await Write(new byte[2 * Block]);
             }
 
-            private static IEnumerable<byte[]> Headers(string name, char type, string mode, long size, long position, bool align)
+            private static IEnumerable<byte[]> Headers(string name, char type, string mode, long size, long position, bool align, string contentOid = null)
             {
                 var records = new List<(string Key, string Value)>();
+                long seconds = 0;
+                if (contentOid != null)
+                {
+                    // Keep unchanged files stable across commits and rebakes. Unity compares file times on import.
+                    seconds = 315532800L + (Convert.ToUInt32(contentOid[..8], 16) & 0x3fffffff);
+                    var nanos = Convert.ToUInt32(contentOid[8..16], 16) % 1000000000;
+                    records.Add(("mtime", FormattableString.Invariant($"{seconds}.{nanos:D9}")));
+                }
                 var nameBytes = Encoding.UTF8.GetBytes(name);
                 var ustarName = nameBytes.Length <= 100 && nameBytes.All(b => b < 0x80);
                 if (!ustarName) records.Add(("path", name));
@@ -374,7 +385,7 @@ namespace Estranged.Lfs.Registry
                     pax.CopyTo(padded, 0);
                     for (var i = 0; i < padded.Length; i += Block) yield return padded.AsSpan(i, Block).ToArray();
                 }
-                yield return Ustar(ustarName ? name : Ascii(name), type, mode, ustarSize ? size : 0);
+                yield return Ustar(ustarName ? name : Ascii(name), type, mode, ustarSize ? size : 0, seconds);
             }
 
             private static string Ascii(string name)
@@ -404,7 +415,7 @@ namespace Estranged.Lfs.Registry
                 throw new InvalidOperationException($"No comment record is {length} bytes long.");
             }
 
-            private static byte[] Ustar(string name, char type, string mode, long size)
+            private static byte[] Ustar(string name, char type, string mode, long size, long seconds = 0)
             {
                 var h = new byte[Block];
                 Encoding.ASCII.GetBytes(name).AsSpan(0, Math.Min(100, name.Length)).CopyTo(h);
@@ -414,7 +425,7 @@ namespace Estranged.Lfs.Registry
                 Octal(108, 8, 0);
                 Octal(116, 8, 0);
                 Octal(124, 12, size);
-                Octal(136, 12, 0);
+                Octal(136, 12, seconds);
                 h[156] = (byte)type;
                 Encoding.ASCII.GetBytes("ustar\0" + "00").CopyTo(h, 257);
                 Octal(329, 8, 0);
@@ -847,11 +858,13 @@ namespace Estranged.Lfs.Registry
                 return raw with { Path = OciVirtualTar.NormalizeRelativePath(raw.Path) };
             }).ToArray();
             var alignLfs = os == "linux" && request.Kind == OciSourceKinds.Lfs;
-            var format = alignLfs ? OciTarFormat.Aligned : policy.TarFormat;
+            if (request.ContentTimestamps && !alignLfs) throw new ArgumentException("Content timestamps require a Linux LFS image.");
+            var format = request.ContentTimestamps ? OciTarFormat.AlignedContentTime : alignLfs ? OciTarFormat.Aligned : policy.TarFormat;
+            var lfsSuffix = request.ContentTimestamps ? "lfs-v2" : "lfs";
             if (entries.Length == 0 && request.Kind != OciSourceKinds.Lfs) throw new ArgumentException("At least one entry is required.", nameof(request));
             OciSourceTree.ValidateTree(entries);
 
-            var tag = request.Kind == OciSourceKinds.Lfs ? $"{request.CommitSha}-{os}-lfs" : $"{request.CommitSha}-{os}";
+            var tag = request.Kind == OciSourceKinds.Lfs ? $"{request.CommitSha}-{os}-{lfsSuffix}" : $"{request.CommitSha}-{os}";
             activity?.SetTag("oci.manifest.tag", tag);
             var existingManifest = await db.OciManifests
                 .FindAsync(new object[] { repositoryId, tag }, token)
@@ -875,7 +888,7 @@ namespace Estranged.Lfs.Registry
 
             if (os == "linux" && request.ParentCommit != null)
             {
-                var parentTag = request.Kind == OciSourceKinds.Lfs ? $"{request.ParentCommit}-{os}-lfs" : $"{request.ParentCommit}-{os}";
+                var parentTag = request.Kind == OciSourceKinds.Lfs ? $"{request.ParentCommit}-{os}-{lfsSuffix}" : $"{request.ParentCommit}-{os}";
                 var parent = await db.OciManifests.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.RepositoryId == repositoryId && x.Tag == parentTag, token)
                     .ConfigureAwait(false);
@@ -1008,14 +1021,15 @@ namespace Estranged.Lfs.Registry
         }
 
         public async Task<OciSourceManifest> ComposeLinuxAsync(Guid id, string commit,
-            IReadOnlyList<OciLayerDescriptor> verifiedGitLayers, CancellationToken token)
+            IReadOnlyList<OciLayerDescriptor> verifiedGitLayers, CancellationToken token, bool contentTimestamps = false)
         {
             ValidateCommit(commit, nameof(commit));
-            var lfs = await GetManifestAsync(id, $"{commit}-linux-lfs", token).ConfigureAwait(false);
+            var suffix = contentTimestamps ? "-v2" : "";
+            var lfs = await GetManifestAsync(id, $"{commit}-linux-lfs{suffix}", token).ConfigureAwait(false);
             if (lfs == null) throw new ArgumentException("Register the commit's LFS tree first.");
             var virtualLayers = await LoadLayersAsync(id, lfs, token).ConfigureAwait(false);
             if (virtualLayers == null) throw new InvalidOperationException("Missing registered virtual layer.");
-            var tag = $"{commit}-linux-composed";
+            var tag = $"{commit}-linux-composed{suffix}";
             var descriptors = virtualLayers.Select(Reuse).Concat(verifiedGitLayers).ToArray();
             var document = ImageDocument(id, tag, commit, "linux", descriptors, new SortedDictionary<string, string>(), DateTime.UtcNow);
             var existing = await GetManifestAsync(id, tag, token).ConfigureAwait(false);

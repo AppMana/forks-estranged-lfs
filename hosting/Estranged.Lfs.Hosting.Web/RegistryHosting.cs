@@ -167,9 +167,9 @@ public static class RegistryHosting
             if (git == null) return Results.NotFound();
             try
             {
-                var layers = await git.Resolve(id, request.CommitSha, request.GitManifestDigest, http.RequestAborted);
+                var layers = await git.Resolve(id, request.CommitSha, request.GitManifestDigest, http.RequestAborted, request.ContentTimestamps);
                 if (layers == null) return Results.NotFound();
-                var image = await oci.ComposeLinuxAsync(id, request.CommitSha, layers, http.RequestAborted);
+                var image = await oci.ComposeLinuxAsync(id, request.CommitSha, layers, http.RequestAborted, request.ContentTimestamps);
                 return Results.Ok(new { tag = image.Tag, manifestDigest = image.Digest });
             }
             catch (OciManifestConflictException e) { return Results.Conflict(new { error = e.Message }); }
@@ -265,7 +265,7 @@ public static class RegistryHosting
     }
 }
 
-public sealed record GitComposition(string CommitSha, string GitManifestDigest);
+public sealed record GitComposition(string CommitSha, string GitManifestDigest, bool ContentTimestamps = false);
 public sealed record PullCredentialResponse(string Username, string Password);
 public sealed record TrustedIssuer(string Issuer, string CaFile = null, string DiscoveryTokenFile = null);
 public sealed class FederatedIdentityVerifier : IIdentityVerifier

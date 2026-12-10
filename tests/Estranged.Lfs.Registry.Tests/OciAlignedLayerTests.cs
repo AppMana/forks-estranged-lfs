@@ -38,10 +38,10 @@ public sealed class OciAlignedLayerTests
         return (entries, blobs, files);
     }
 
-    private static async Task<byte[]> Layer(OciSourceEntry[] entries, Blobs blobs)
+    private static async Task<byte[]> Layer(OciSourceEntry[] entries, Blobs blobs, OciTarFormat format = OciTarFormat.Aligned)
     {
         await using var output = new MemoryStream();
-        await OciVirtualTar.WriteLayerAsync(entries, "linux", blobs, output, default, OciTarFormat.Aligned);
+        await OciVirtualTar.WriteLayerAsync(entries, "linux", blobs, output, default, format);
         return output.ToArray();
     }
 
@@ -120,6 +120,30 @@ public sealed class OciAlignedLayerTests
         var (digest, size) = await OciVirtualTar.ComputeLayerDigestAndSizeAsync(entries, "linux", blobs, default, OciTarFormat.Aligned);
         Assert.Equal(OciVirtualTar.Sha256Prefixed(first), digest);
         Assert.Equal(first.Length, size);
+    }
+
+    [Fact]
+    public async Task ContentTimestampsSurviveRebakesAndIdentifyChangedBytes()
+    {
+        var (entries, blobs, _) = Fixture();
+        var format = OciTarFormat.AlignedContentTime;
+        var layer = await Layer(entries, blobs, format);
+        Assert.Equal(layer, await Layer(entries.Reverse().ToArray(), blobs, format));
+        Assert.All(Scan(layer).Where(x => x.Size >= 4096), x => Assert.Equal(0L, x.Offset % 4096));
+        var a = entries.First(e => e.Path == "Assets/a.cs");
+        var other = entries.First(e => e.Path == "Assets/Art/exact.bin");
+        var changed = a with { Oid = other.Oid, Size = other.Size };
+        async Task<DateTimeOffset> Timestamp(OciSourceEntry file)
+        {
+            await using var reader = new TarReader(new MemoryStream(await Layer(new[] { file }, blobs, format)));
+            while (await reader.GetNextEntryAsync() is { } entry)
+                if (entry.Name == file.Path) return entry.ModificationTime;
+            throw new InvalidDataException(file.Path);
+        }
+        var originalTime = await Timestamp(a);
+        Assert.NotEqual(DateTimeOffset.UnixEpoch, originalTime);
+        Assert.NotEqual(originalTime, await Timestamp(changed));
+        Assert.Equal(originalTime, await Timestamp(a with { Path = "moved.cs" }));
     }
 
     [Fact]

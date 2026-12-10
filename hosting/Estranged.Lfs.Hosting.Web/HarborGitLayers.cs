@@ -95,7 +95,7 @@ public sealed class HarborGitLayers
         return JsonDocument.Parse(bytes);
     }
 
-    public async Task<OciLayerDescriptor[]> Resolve(Guid id, string commit, string digest, CancellationToken token)
+    public async Task<OciLayerDescriptor[]> Resolve(Guid id, string commit, string digest, CancellationToken token, bool contentTimestamps = false)
     {
         var name = await LinkedRepository(id, "_manifests/revisions", digest, token);
         if (name == null) return null;
@@ -104,6 +104,8 @@ public sealed class HarborGitLayers
         if (root.GetProperty("mediaType").GetString() != OciVirtualTar.ManifestMediaType ||
             root.GetProperty("annotations").GetProperty("org.opencontainers.image.revision").GetString() != commit)
             throw new ArgumentException("Harbor source manifest does not describe this commit.");
+        if (contentTimestamps && root.GetProperty("annotations").GetProperty("com.appmana.source.git.format").GetString() != "2")
+            throw new ArgumentException("Expected Git layers with content timestamps.");
         var config = root.GetProperty("config");
         var configDigest = config.GetProperty("digest").GetString();
         if (config.GetProperty("mediaType").GetString() != OciVirtualTar.ConfigMediaType ||

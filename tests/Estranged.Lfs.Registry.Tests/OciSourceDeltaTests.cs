@@ -166,9 +166,9 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
 
     private static string Commit(char c) => new(c, 40);
 
-    private Task<OciManifestResult> Register(OciSourceService service, char commit, char? parent, OciSourceEntry[] entries, string kind = OciSourceKinds.Source) =>
+    private Task<OciManifestResult> Register(OciSourceService service, char commit, char? parent, OciSourceEntry[] entries, string kind = OciSourceKinds.Source, bool contentTimestamps = false) =>
         service.RegisterManifestAsync(repositoryId, new OciManifestRequest(Commit(commit), "linux", entries, BucketCount: 4,
-            ParentCommit: parent is { } p ? Commit(p) : null, Kind: kind), new Reader(blobs), default);
+            ParentCommit: parent is { } p ? Commit(p) : null, Kind: kind, ContentTimestamps: contentTimestamps), new Reader(blobs), default);
 
     private OciSourceEntry[] BaseTree() => new[]
     {
@@ -333,6 +333,25 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
         Assert.Null(await service.GetLayerAsync(repositoryId, git.Digest, default));
         var empty = await Register(service, '3', null, Array.Empty<OciSourceEntry>(), OciSourceKinds.Lfs);
         Assert.Empty(empty.Layers);
+    }
+
+    [Fact]
+    public async Task TimestampedCompositionsCoexistWithEarlierImagesOfTheSameCommit()
+    {
+        await using var db = Db();
+        var service = new OciSourceService(db);
+        var tree = BaseTree();
+        var git = Array.Empty<OciLayerDescriptor>();
+        var old = await Register(service, '1', null, tree, OciSourceKinds.Lfs);
+        var oldImage = await service.ComposeLinuxAsync(repositoryId, Commit('1'), git, default);
+        var seed = await Register(service, '1', null, tree, OciSourceKinds.Lfs, true);
+        var image = await service.ComposeLinuxAsync(repositoryId, Commit('1'), git, default, true);
+        Assert.Equal(Commit('1') + "-linux-composed-v2", image.Tag);
+        Assert.NotEqual(old.ManifestDigest, seed.ManifestDigest);
+        Assert.NotEqual(oldImage.Digest, image.Digest);
+        Assert.Equal(oldImage.Digest, (await service.GetManifestAsync(repositoryId, oldImage.Tag, default)).Digest);
+        var child = await Register(service, '2', '1', tree, OciSourceKinds.Lfs, true);
+        Assert.Equal(seed.Layers.Select(l => l.Digest), child.Layers.Select(l => l.Digest));
     }
 
     [Fact]
