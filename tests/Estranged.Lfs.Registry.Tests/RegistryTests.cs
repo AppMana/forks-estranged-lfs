@@ -38,6 +38,25 @@ public sealed class RegistryTests : IAsyncLifetime
         await using var admin = new NpgsqlConnection(Admin); await admin.OpenAsync();
         await using var command = new NpgsqlCommand($"DROP DATABASE {database} WITH (FORCE)", admin); await command.ExecuteNonQueryAsync();
     }
+    [Fact] public async Task HarborRoutesFollowTheBuildControllersWriteGrants()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var enrolled = await service.Reconcile(owner, "repo", new("repo", "owner",
+            new[] { new DesiredGrant(other.Issuer, other.Subject, "manage") }), default);
+        DesiredGrant Build(string ns, string permission = "write", string issuer = "https://issuer.test") =>
+            new(issuer, $"system:serviceaccount:{ns}:build-execution", permission);
+        await service.ReconcileGrants(owner, enrolled.Id, "project", new[] {
+            Build("alpha-build"), Build("beta-build"), Build("unrelated"), Build("foreign-build", issuer: "https://other.test"),
+            Build("reader-build", "read") }, default);
+        await service.ReconcileGrants(other, enrolled.Id, "delegated", new[] { Build("delegated-build") }, default);
+        Assert.Equal(new[] { $"alpha-build/source-{enrolled.Id}", $"beta-build/source-{enrolled.Id}" },
+            await HarborGitLayers.BuildRepositories(db, owner, enrolled.Id, default));
+        Assert.Empty(await HarborGitLayers.BuildRepositories(db, owner, Guid.NewGuid(), default));
+        await service.ReconcileGrants(owner, enrolled.Id, "project", Array.Empty<DesiredGrant>(), default);
+        Assert.Empty(await HarborGitLayers.BuildRepositories(db, owner, enrolled.Id, default));
+    }
+
     [Fact] public async Task MigrationCanRunTwiceWithoutLosingData()
     {
         await using var db = Db(); var enrolled = await Service(db).Reconcile(owner, "external-id", Request(), default);

@@ -54,7 +54,7 @@ public sealed class HarborGitLayersTests
         var endpoint = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         using var client = new AmazonS3Client(new BasicAWSCredentials("fixture", "fixture-secret"), new AmazonS3Config {
             ServiceURL = endpoint, ForcePathStyle = true, AuthenticationRegion = "us-east-1" });
-        using var store = new HarborGitLayers(client, "harbor-registry", new() { [id] = name });
+        var store = new HarborGitLayers(client, "harbor-registry", new() { [id] = name });
         var resolved = await store.Resolve(id, commit, manifest, default);
         Assert.Equal(layer, Assert.Single(resolved).Digest);
         var located = await store.Locate(id, layer, false, default);
