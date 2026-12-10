@@ -6,6 +6,7 @@ using Estranged.Lfs.Data;
 using Moq;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net;
@@ -24,6 +25,8 @@ namespace Estranged.Lfs.Tests.Adapter.S3
         [Fact]
         public async Task TestDownloadBlobFound()
         {
+            using var batch = new Activity("lfs-batch").SetIdFormat(ActivityIdFormat.W3C).Start();
+            batch.TraceStateString = "app=build";
             var mockClient = mockRepository.Create<IAmazonS3>();
 
             mockClient.Setup(x => x.GetObjectMetadataAsync("my-bucket", "prefix/d53de494a038b6a8ede0aea08c38bde00244b155924bf4c463d1de208faecee8", It.IsAny<CancellationToken>()))
@@ -44,6 +47,8 @@ namespace Estranged.Lfs.Tests.Adapter.S3
 
             var signedBlob = await adapter.UriForDownload("d53de494a038b6a8ede0aea08c38bde00244b155924bf4c463d1de208faecee8", CancellationToken.None);
 
+            Assert.Equal(batch.Id, signedBlob.Headers["traceparent"]);
+            Assert.Equal("app=build", signedBlob.Headers["tracestate"]);
             Assert.Null(signedBlob.ErrorCode);
             Assert.Null(signedBlob.ErrorMessage);
             Assert.Equal(19961, signedBlob.Size);
@@ -91,6 +96,8 @@ namespace Estranged.Lfs.Tests.Adapter.S3
         [Fact]
         public async Task TestUploadBlob()
         {
+            using var batch = new Activity("lfs-batch").SetIdFormat(ActivityIdFormat.W3C).Start();
+            batch.TraceStateString = "app=build";
             var mockClient = mockRepository.Create<IAmazonS3>();
 
             mockClient.Setup(x => x.Config).Returns(new AmazonS3Config { ServiceURL = "https://s3.example" });
@@ -108,6 +115,8 @@ namespace Estranged.Lfs.Tests.Adapter.S3
 
             var signedBlob = await adapter.UriForUpload("wibble", 10, CancellationToken.None);
 
+            Assert.Equal(batch.Id, signedBlob.Headers["traceparent"]);
+            Assert.Equal("app=build", signedBlob.Headers["tracestate"]);
             Assert.Null(signedBlob.ErrorCode);
             Assert.Null(signedBlob.ErrorMessage);
             Assert.Equal("https://www.example.com/", signedBlob.Uri.ToString());

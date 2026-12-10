@@ -4,6 +4,7 @@ using Amazon.S3.Model;
 using Estranged.Lfs.Data;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -144,6 +145,19 @@ namespace Estranged.Lfs.Adapter.S3
             return new Uri(client.GetPreSignedURL(request));
         }
 
+        private static Dictionary<string, string> TransferHeaders()
+        {
+            var headers = new Dictionary<string, string>();
+            var activity = Activity.Current;
+            if (activity?.IdFormat == ActivityIdFormat.W3C && activity.Id != null)
+            {
+                headers["traceparent"] = activity.Id;
+                if (!string.IsNullOrEmpty(activity.TraceStateString))
+                    headers["tracestate"] = activity.TraceStateString;
+            }
+            return headers;
+        }
+
         public async Task<SignedBlob> UriForDownload(string oid, CancellationToken token)
         {
             GetObjectMetadataResponse metadataResponse;
@@ -171,6 +185,7 @@ namespace Estranged.Lfs.Adapter.S3
             {
                 Uri = MakePreSignedUrl(oid, HttpVerb.GET, null),
                 Size = metadataResponse.ContentLength,
+                Headers = TransferHeaders(),
                 Expiry = config.Expiry
             };
         }
@@ -184,7 +199,8 @@ namespace Estranged.Lfs.Adapter.S3
                     return deduplicated;
             }
 
-            var headers = new Dictionary<string, string> { { "Content-Type", BlobConstants.UploadMimeType } };
+            var headers = TransferHeaders();
+            headers["Content-Type"] = BlobConstants.UploadMimeType;
             if (requireSha256) headers["x-amz-checksum-sha256"] = Convert.ToBase64String(Convert.FromHexString(oid));
             return new SignedBlob
             {
