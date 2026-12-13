@@ -93,6 +93,22 @@ public sealed class IdentityTests
         Assert.Equal(1, discovery.Calls);
     }
 
+    // SeaweedFS STS checks nbf with no leeway on a clock a few milliseconds
+    // behind ours; a token stamped "not before now" fails there whenever it is
+    // minted in the first milliseconds of a second.
+    [Fact] public void StorageTokensAreValidAtOnceOnAVerifierWhoseClockTrailsOurs()
+    {
+        using var rsa = RSA.Create(2048); using var issuer = new StorageTokenIssuer("https://lfs.test", rsa.ExportRSAPrivateKeyPem());
+        var token = issuer.Issue(Guid.NewGuid(), "AppMana/lbxx/", false, DateTime.UtcNow.AddHours(1));
+        var trailing = DateTime.UtcNow.AddSeconds(-1);
+        new JwtSecurityTokenHandler().ValidateToken(token, new TokenValidationParameters
+        {
+            ValidIssuer = "https://lfs.test", ValidAudience = RepositoryGrant.StorageAudience,
+            IssuerSigningKey = new RsaSecurityKey(rsa), ClockSkew = TimeSpan.Zero,
+            LifetimeValidator = (notBefore, expires, _, _) => (notBefore == null || notBefore <= trailing) && expires > trailing,
+        }, out _);
+    }
+
     [Fact] public void StorageTokensCarryOnlyValidatedScopeAndBoundedLifetime()
     {
         using var rsa = RSA.Create(2048); using var issuer = new StorageTokenIssuer("https://lfs.test", rsa.ExportRSAPrivateKeyPem());
