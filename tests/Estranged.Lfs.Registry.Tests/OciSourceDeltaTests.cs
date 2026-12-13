@@ -336,6 +336,35 @@ public sealed class OciSourceDeltaPostgresTests : IAsyncLifetime
     }
 
     [Fact]
+    public void ComposedLayerCapFitsContainerdMountDataInOnePage()
+    {
+        // Writable overlay view at the cap: absolute workdir/upperdir under a
+        // 128-byte snapshotter root, 20-digit snapshot IDs, compacted lowerdirs.
+        var root = new string('r', 128);
+        var id = new string('9', 20);
+        string Data(int layers) => string.Join(",",
+            $"workdir={root}/snapshots/{id}/work", $"upperdir={root}/snapshots/{id}/fs",
+            "lowerdir=" + string.Join(":", Enumerable.Repeat($"{id}/fs", layers)), "index=off", "userxattr");
+        Assert.True(Data(OciSourceService.MaxComposedLayers).Length <= 4096);
+        Assert.True(Data(OciSourceService.MaxComposedLayers + 1).Length > 4096);
+    }
+
+    [Fact]
+    public async Task CompositionBeyondTheMountDataBudgetIsRefused()
+    {
+        await using var db = Db();
+        var service = new OciSourceService(db);
+        var lfs = await Register(service, '1', null, BaseTree(), OciSourceKinds.Lfs);
+        OciLayerDescriptor[] Git(int count) => Enumerable.Range(0, count).Select(i =>
+            new OciLayerDescriptor(OciVirtualTar.LayerMediaType, "sha256:" + i.ToString("x64"), 1024, "git", true)).ToArray();
+        var room = OciSourceService.MaxComposedLayers - lfs.Layers.Length;
+        await Assert.ThrowsAsync<ArgumentException>(() => service.ComposeLinuxAsync(repositoryId, Commit('1'), Git(room + 1), default));
+        var image = await service.ComposeLinuxAsync(repositoryId, Commit('1'), Git(room), default);
+        using var config = JsonDocument.Parse(image.ConfigJson);
+        Assert.Equal(OciSourceService.MaxComposedLayers, config.RootElement.GetProperty("rootfs").GetProperty("diff_ids").GetArrayLength());
+    }
+
+    [Fact]
     public async Task TimestampedCompositionsCoexistWithEarlierImagesOfTheSameCommit()
     {
         await using var db = Db();
