@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Moq;
+using System.Diagnostics;
 using Xunit;
 namespace Estranged.Lfs.Registry.Tests;
 public sealed class BatchTests
@@ -143,5 +144,124 @@ public sealed class BatchTests
 
         Assert.Equal("basic", result.Value.Transfer);
         Assert.Same(objects, result.Value.Objects);
+    }
+
+    sealed class ParentBasedListener : IDisposable
+    {
+        readonly ActivityListener listener;
+        public readonly List<Activity> Recorded = new();
+
+        public ParentBasedListener(params string[] sources)
+        {
+            listener = new ActivityListener
+            {
+                ShouldListenTo = source => sources.Contains(source.Name),
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
+                    options.Parent == default || options.Parent.TraceFlags.HasFlag(ActivityTraceFlags.Recorded)
+                        ? ActivitySamplingResult.AllDataAndRecorded
+                        : ActivitySamplingResult.None,
+                ActivityStopped = activity => { lock (Recorded) Recorded.Add(activity); },
+            };
+            ActivitySource.AddActivityListener(listener);
+        }
+
+        public void Dispose() => listener.Dispose();
+    }
+
+    [Fact]
+    public async Task StorageCallsRunUnrecordedInTheBatchTraceAndTheBatchIsOneSpan()
+    {
+        using var request = new ActivitySource("test.request");
+        using var storage = new ActivitySource("test.storage");
+        using var listener = new ParentBasedListener("test.request", "test.storage", "Estranged.Lfs.Api");
+        Activity inside = null;
+        Activity storageCall = null;
+        var manager = new Mock<IObjectManager>();
+        manager.Setup(x => x.DownloadObjects(It.IsAny<IList<RequestObject>>(), It.IsAny<CancellationToken>())).Returns(async () =>
+        {
+            await Task.Yield();
+            inside = Activity.Current;
+            storageCall = storage.StartActivity("HEAD");
+            storageCall?.Stop();
+            return Array.Empty<ResponseObject>();
+        });
+        var (controller, _, _) = Create(manager.Object);
+
+        using var server = request.StartActivity("POST {org}/{repo}/objects/batch");
+        await controller.BatchAsync("AppMana", "game", Request(LfsOperation.Download));
+
+        Assert.Same(server, Activity.Current);
+        Assert.NotNull(inside);
+        Assert.Equal(server.TraceId, inside.TraceId);
+        Assert.False(inside.Recorded);
+        Assert.EndsWith("-00", inside.Id);
+        Assert.Null(storageCall);
+        var batch = Assert.Single(listener.Recorded, x => x.Source.Name == "Estranged.Lfs.Api");
+        Assert.Equal(server.SpanId, batch.ParentSpanId);
+        Assert.Equal("lfs.batch.storage", batch.DisplayName);
+        Assert.Equal("download", batch.GetTagItem("lfs.operation"));
+        Assert.Equal(3, batch.GetTagItem("lfs.objects"));
+    }
+
+    [Fact]
+    public async Task AStorageFailureMarksTheBatchSpan()
+    {
+        using var request = new ActivitySource("test.request");
+        using var listener = new ParentBasedListener("test.request", "Estranged.Lfs.Api");
+        var manager = new Mock<IObjectManager>();
+        manager.Setup(x => x.DownloadObjects(It.IsAny<IList<RequestObject>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TransientUpstreamException("object storage", new HttpRequestException("Connection reset")));
+        var (controller, _, _) = Create(manager.Object);
+
+        using var server = request.StartActivity("POST {org}/{repo}/objects/batch");
+        await controller.BatchAsync("AppMana", "game", Request(LfsOperation.Download));
+
+        var batch = Assert.Single(listener.Recorded, x => x.Source.Name == "Estranged.Lfs.Api");
+        Assert.Equal(ActivityStatusCode.Error, batch.Status);
+    }
+
+    [Fact]
+    public async Task AStorageRequestInABatchCarriesAnUnsampledTraceparentAndIsNotRecorded()
+    {
+        using var request = new ActivitySource("test.request");
+        using var listener = new ParentBasedListener("test.request", "System.Net.Http", "Estranged.Lfs.Api");
+        using var storage = new System.Net.HttpListener();
+        var port = FreePort();
+        storage.Prefixes.Add($"http://127.0.0.1:{port}/");
+        storage.Start();
+        var served = Task.Run(async () =>
+        {
+            var context = await storage.GetContextAsync();
+            var header = context.Request.Headers["traceparent"];
+            context.Response.StatusCode = 404;
+            context.Response.Close();
+            return header;
+        });
+        using var http = new HttpClient();
+        var manager = new Mock<IObjectManager>();
+        manager.Setup(x => x.DownloadObjects(It.IsAny<IList<RequestObject>>(), It.IsAny<CancellationToken>())).Returns(async () =>
+        {
+            using var head = new HttpRequestMessage(HttpMethod.Head, $"http://127.0.0.1:{port}/objects/oid-0");
+            await http.SendAsync(head);
+            return Array.Empty<ResponseObject>();
+        });
+        var (controller, _, _) = Create(manager.Object);
+
+        using var server = request.StartActivity("POST {org}/{repo}/objects/batch");
+        await controller.BatchAsync("AppMana", "game", Request(LfsOperation.Download));
+
+        var traceparent = await served.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.StartsWith($"00-{server.TraceId}-", traceparent);
+        Assert.EndsWith("-00", traceparent);
+        Assert.DoesNotContain(listener.Recorded, x => x.Source.Name == "System.Net.Http");
+    }
+
+    static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
     }
 }
