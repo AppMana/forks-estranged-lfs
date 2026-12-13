@@ -397,7 +397,8 @@ public sealed class StorageTokenIssuer : IStorageTokenIssuer, IDisposable
         if (expiresAt <= now) throw new AuthenticationException("Expired identity.");
         var claims = new[] { new Claim("sub", "r/" + repositoryId.ToString("D")), new Claim("repository_id", repositoryId.ToString("D")),
             new Claim("storage_prefix", storagePrefix), new Claim("seaweedfs_policies", write ? "lfs-repository-rw" : "lfs-repository-read"), new Claim("jti", Guid.NewGuid().ToString("N")) };
-        return new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(Issuer, RepositoryGrant.StorageAudience, claims, now, expiresAt, signing));
+        // No nbf: the token is valid from minting until exp, also on a verifier whose clock trails ours.
+        return new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(Issuer, RepositoryGrant.StorageAudience, claims, null, expiresAt, signing));
     }
     public void Dispose() => rsa.Dispose();
 }
