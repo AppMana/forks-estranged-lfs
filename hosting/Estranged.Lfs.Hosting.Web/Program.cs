@@ -236,6 +236,7 @@ services.AddOpenTelemetry()
     {
         tracing
             .AddSource(OciSourceService.Telemetry.Name)
+            .AddSource(Estranged.Lfs.Api.Controllers.ObjectsController.Telemetry.Name)
             .AddAspNetCoreInstrumentation(opts =>
             {
                 opts.Filter = ctx => ctx.Request.Path != "/healthz" && ctx.Request.Path != "/readyz";

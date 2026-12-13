@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,6 +13,8 @@ namespace Estranged.Lfs.Api.Controllers
     [Route("{org}/{repo}/objects")]
     public class ObjectsController : ControllerBase
     {
+        public static readonly ActivitySource Telemetry = new("Estranged.Lfs.Api");
+
         private readonly IObjectManager objectManager;
         private readonly ILogger<ObjectsController> logger;
         private readonly LfsBatchOptions options;
@@ -36,22 +39,27 @@ namespace Estranged.Lfs.Api.Controllers
             CancellationToken aborted = HttpContext.RequestAborted;
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             budget.CancelAfter(options.RequestBudget);
+            using var batch = Telemetry.StartActivity("lfs.batch.storage");
+            batch?.SetTag("lfs.operation", operation);
+            batch?.SetTag("lfs.objects", objectCount);
             try
             {
-                var objects = request.Operation == LfsOperation.Upload
-                    ? await objectManager.UploadObjects(request.Objects, budget.Token).ConfigureAwait(false)
-                    : await objectManager.DownloadObjects(request.Objects, budget.Token).ConfigureAwait(false);
+                var objects = await Unrecorded(() => request.Operation == LfsOperation.Upload
+                    ? objectManager.UploadObjects(request.Objects, budget.Token)
+                    : objectManager.DownloadObjects(request.Objects, budget.Token)).ConfigureAwait(false);
                 // Only basic transfer actions are issued.
                 return new BatchResponse { Transfer = "basic", Objects = objects };
             }
             catch (TransientUpstreamException exception)
             {
+                batch?.SetStatus(ActivityStatusCode.Error);
                 logger.LogWarning(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} could not reach {Upstream}; asking the client to retry",
                     operation, objectCount, org, repo, exception.Upstream);
                 return LfsResults.RetryLater(HttpContext, options, "Storage is temporarily unavailable.");
             }
             catch (OperationCanceledException exception) when (budget.IsCancellationRequested && !aborted.IsCancellationRequested)
             {
+                batch?.SetStatus(ActivityStatusCode.Error);
                 logger.LogWarning(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} exceeded its {Budget} budget; asking the client to retry",
                     operation, objectCount, org, repo, options.RequestBudget);
                 return LfsResults.RetryLater(HttpContext, options, "Storage did not answer in time.");
@@ -63,16 +71,33 @@ namespace Estranged.Lfs.Api.Controllers
             }
             catch (UnauthorizedAccessException exception)
             {
+                batch?.SetStatus(ActivityStatusCode.Error);
                 logger.LogWarning(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} was denied by repository storage",
                     operation, objectCount, org, repo);
                 return LfsResults.Error(StatusCodes.Status403Forbidden, "Repository storage denied access.");
             }
             catch (Exception exception)
             {
+                batch?.SetStatus(ActivityStatusCode.Error);
                 logger.LogError(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} failed",
                     operation, objectCount, org, repo);
                 throw;
             }
+        }
+
+        // The per-object storage checks of a batch (one HEAD and query per object,
+        // most answering 404) run in an unrecorded context of the batch's trace:
+        // a parent-based sampler drops their spans and the storage servers they
+        // call receive an unsampled traceparent, so the batch span stands for them.
+        static async Task<T> Unrecorded<T>(Func<Task<T>> work)
+        {
+            var parent = Activity.Current;
+            if (parent == null)
+                return await work().ConfigureAwait(false);
+            using var unrecorded = new Activity("lfs.batch.storage.calls");
+            unrecorded.SetParentId(parent.TraceId, parent.SpanId, ActivityTraceFlags.None);
+            unrecorded.Start();
+            return await work().ConfigureAwait(false);
         }
     }
 }
