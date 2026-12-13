@@ -1020,6 +1020,23 @@ namespace Estranged.Lfs.Registry
             };
         }
 
+        // containerd joins an overlay's data options and refuses more than one
+        // page (core/mount/mount_linux.go). Past 3584 bytes it rewrites the
+        // lowerdirs relative to the snapshots directory, so each lower costs its
+        // snapshot ID (a bolt sequence, at most 20 digits), "/fs" and a ':'.
+        // A writable view also carries absolute workdir= and upperdir= paths
+        // under the snapshotter root (allowed 128 bytes; k0s uses 61), index=off
+        // and userxattr, joined by commas.
+        const int MountDataLimit = 4096;
+        const int MaxSnapshotIdLength = 20;
+        const int MaxSnapshotterRootLength = 128;
+        static readonly int FixedMountDataLength =
+            ("workdir=".Length + MaxSnapshotterRootLength + "/snapshots/".Length + MaxSnapshotIdLength + "/work".Length) +
+            ("upperdir=".Length + MaxSnapshotterRootLength + "/snapshots/".Length + MaxSnapshotIdLength + "/fs".Length) +
+            "index=off".Length + "userxattr".Length + "lowerdir=".Length + 4;
+        public static readonly int MaxComposedLayers =
+            (MountDataLimit - FixedMountDataLength + 1) / (MaxSnapshotIdLength + "/fs".Length + 1);
+
         public async Task<OciSourceManifest> ComposeLinuxAsync(Guid id, string commit,
             IReadOnlyList<OciLayerDescriptor> verifiedGitLayers, CancellationToken token, bool contentTimestamps = false)
         {
@@ -1031,6 +1048,8 @@ namespace Estranged.Lfs.Registry
             if (virtualLayers == null) throw new InvalidOperationException("Missing registered virtual layer.");
             var tag = $"{commit}-linux-composed{suffix}";
             var descriptors = virtualLayers.Select(Reuse).Concat(verifiedGitLayers).ToArray();
+            if (descriptors.Length > MaxComposedLayers)
+                throw new ArgumentException($"A composed image of {descriptors.Length} layers exceeds the {MaxComposedLayers} that fit containerd's overlay mount data; rebake the Git layers.");
             var document = ImageDocument(id, tag, commit, "linux", descriptors, new SortedDictionary<string, string>(), DateTime.UtcNow);
             var existing = await GetManifestAsync(id, tag, token).ConfigureAwait(false);
             if (existing != null)
