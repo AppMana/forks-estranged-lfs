@@ -184,6 +184,28 @@ if (isS3)
             sp.GetRequiredService<HttpClient>(), rootS3, sharedKeyPrefix, deduplicateUploads, populator,
             logger: sp.GetRequiredService<ILogger<RepositoryScopedS3BlobAdapter>>());
     });
+    string pullThroughBroker = cfg["LFS_PULL_THROUGH_BROKER_URL"];
+    if (registryEnabled && !string.IsNullOrWhiteSpace(pullThroughBroker))
+    {
+        services.AddSingleton(sp => new PullThroughFiller(
+            new BrokerSourceTokens(new HttpClient { Timeout = TimeSpan.FromSeconds(15) }, pullThroughBroker,
+                cfg["LFS_PULL_THROUGH_TOKEN_FILE"] ?? "/var/run/secrets/kubernetes.io/serviceaccount/token"),
+            new S3FillStore(sp.GetRequiredService<IAmazonS3>(), lfsBucket),
+            new PostgresFillLock(RepositoryDbContextFactory.ConnectionString()),
+            new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan },
+            sp.GetRequiredService<ILogger<PullThroughFiller>>(),
+            cfg["LFS_PULL_THROUGH_TEMP"]));
+        services.AddScoped<Func<string, IObjectFiller>>(sp => repositoryId =>
+            new RepositoryObjectFiller(sp.GetRequiredService<PullThroughFiller>(), repositoryId, sp.GetRequiredService<RepositoryGrant>()));
+        // Only UUID routes fill: the legacy routes have no upstream enrollment.
+        services.AddScoped<IObjectFiller>(sp =>
+        {
+            var http = sp.GetRequiredService<IHttpContextAccessor>().HttpContext;
+            return http?.Request.RouteValues["org"]?.ToString() == "r"
+                ? sp.GetRequiredService<Func<string, IObjectFiller>>()(http.Request.RouteValues["repo"]?.ToString())
+                : null;
+        });
+    }
     services.AddScoped<IBlobAdapter>(sp =>
     {
         var http = sp.GetRequiredService<IHttpContextAccessor>().HttpContext;
@@ -236,6 +258,7 @@ services.AddOpenTelemetry()
     {
         tracing
             .AddSource(OciSourceService.Telemetry.Name)
+            .AddSource(PullThroughFiller.Telemetry.Name)
             .AddAspNetCoreInstrumentation(opts =>
             {
                 opts.Filter = ctx => ctx.Request.Path != "/healthz" && ctx.Request.Path != "/readyz";
@@ -279,6 +302,38 @@ static string RouteObjectKeyPrefix(HttpContext http)
 }
 
 sealed record FallbackS3(AmazonS3Client Client, S3BlobAdapterConfig Config);
+
+/// <summary>Stores pulled-through objects with the gateway's own storage credential, under the repository's prefix.</summary>
+sealed class S3FillStore : IFillStore
+{
+    readonly IAmazonS3 client;
+    readonly string bucket;
+    public S3FillStore(IAmazonS3 client, string bucket) { this.client = client; this.bucket = bucket; }
+
+    public async Task<bool> ExistsAsync(string key, System.Threading.CancellationToken token)
+    {
+        try
+        {
+            await client.GetObjectMetadataAsync(bucket, key, token);
+            return true;
+        }
+        catch (AmazonS3Exception exception) when (exception.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+    }
+
+    public Task PutAsync(string key, string path, string oid, long size, System.Threading.CancellationToken token) =>
+        client.PutObjectAsync(new Amazon.S3.Model.PutObjectRequest
+        {
+            BucketName = bucket,
+            Key = key,
+            FilePath = path,
+            ContentType = BlobConstants.UploadMimeType,
+            // Storage verifies the content against the OID as well.
+            ChecksumSHA256 = Convert.ToBase64String(Convert.FromHexString(oid)),
+        }, token);
+}
 sealed record S3FallbackConfig(
     string Bucket,
     string KeyPrefix,

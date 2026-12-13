@@ -12,10 +12,12 @@ namespace Estranged.Lfs.Data
         public const int MaxConcurrentDownloadLookups = 16;
 
         private readonly IBlobAdapter blobAdapter;
+        private readonly IObjectFiller filler;
 
-        public ObjectManager(IBlobAdapter blobAdapter)
+        public ObjectManager(IBlobAdapter blobAdapter, IObjectFiller filler = null)
         {
             this.blobAdapter = blobAdapter;
+            this.filler = filler;
         }
 
         /// <summary>
@@ -102,6 +104,8 @@ namespace Estranged.Lfs.Data
             // at a time made a 100-object batch cost the sum of its latencies and
             // overrun the controller's 25 second budget; bound the fan-out instead.
             var signedBlobs = await LookupAll(objects, (x, t) => blobAdapter.UriForDownload(x.Oid, t), token).ConfigureAwait(false);
+            if (filler != null)
+                await FillMissing(objects, signedBlobs, token).ConfigureAwait(false);
 
             var responseObjects = new List<ResponseObject>();
             foreach ((RequestObject requestObject, SignedBlob signedBlob) in objects.Zip(signedBlobs))
@@ -140,6 +144,29 @@ namespace Estranged.Lfs.Data
             }
 
             return responseObjects;
+        }
+
+        private static readonly IReadOnlyDictionary<int, string> FillErrors = new Dictionary<int, string>
+        {
+            [404] = "Object does not exist on the server or its upstream.",
+            [502] = "The upstream served content that does not match the object's OID and size.",
+            [509] = "The upstream's bandwidth quota is exhausted.",
+        };
+
+        private async Task FillMissing(IList<RequestObject> objects, SignedBlob[] signedBlobs, CancellationToken token)
+        {
+            var missing = Enumerable.Range(0, objects.Count).Where(i => signedBlobs[i].ErrorCode == 404).ToList();
+            if (missing.Count == 0) return;
+            var outcomes = await filler.FillAsync(missing.Select(i => objects[i]).ToList(), token).ConfigureAwait(false);
+            var filled = missing.Where(i => outcomes.TryGetValue(objects[i].Oid, out var status) && status == 200).ToList();
+            foreach (var i in missing.Except(filled))
+            {
+                int status = outcomes.TryGetValue(objects[i].Oid, out var code) ? code : 404;
+                if (status != 404)
+                    signedBlobs[i] = new SignedBlob { ErrorCode = status, ErrorMessage = FillErrors.TryGetValue(status, out var message) ? message : "Upstream fetch failed." };
+            }
+            var lookups = await LookupAll(filled.Select(i => objects[i]).ToList(), (x, t) => blobAdapter.UriForDownload(x.Oid, t), token).ConfigureAwait(false);
+            for (int n = 0; n < filled.Count; n++) signedBlobs[filled[n]] = lookups[n];
         }
     }
 }

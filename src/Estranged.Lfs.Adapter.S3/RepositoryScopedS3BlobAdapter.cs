@@ -203,8 +203,15 @@ namespace Estranged.Lfs.Adapter.S3
         public async Task<Stream> OpenReadAsync(string oid, CancellationToken token)
         {
             ValidateOid(oid);
-            var response = await RetryForbiddenAsync(oid, (current, attempt) => current.OpenObjectAsync(oid, attempt), token).ConfigureAwait(false);
-            return new OwnedResponseStream(response);
+            try
+            {
+                var response = await RetryForbiddenAsync(oid, (current, attempt) => current.OpenObjectAsync(oid, attempt), token).ConfigureAwait(false);
+                return new OwnedResponseStream(response);
+            }
+            catch (AmazonS3Exception exception) when (exception.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                throw new FileNotFoundException("LFS object is not stored.", oid, exception);
+            }
         }
 
         private sealed class OwnedResponseStream : Stream

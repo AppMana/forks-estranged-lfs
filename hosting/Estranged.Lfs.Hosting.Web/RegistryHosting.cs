@@ -145,6 +145,15 @@ public static class RegistryHosting
             try
             {
                 var reader = readerFactory(id.ToString("D"));
+                var fillers = http.RequestServices.GetService<Func<string, IObjectFiller>>();
+                if (fillers != null)
+                {
+                    // An object the image needs and storage lacks is fetched from the repository's upstream.
+                    var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
+                    foreach (var entry in request?.Entries ?? Array.Empty<OciSourceEntry>())
+                        if (!entry.IsWhiteout && entry.Oid != null) sizes[entry.Oid] = entry.Size;
+                    reader = new PullThroughObjectReader(reader, fillers(id.ToString("D")), sizes);
+                }
                 try
                 {
                     var result = await oci.RegisterManifestAsync(id, request, reader, http.RequestAborted);
