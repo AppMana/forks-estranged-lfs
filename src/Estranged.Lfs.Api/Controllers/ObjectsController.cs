@@ -44,12 +44,6 @@ namespace Estranged.Lfs.Api.Controllers
                 // Only basic transfer actions are issued.
                 return new BatchResponse { Transfer = "basic", Objects = objects };
             }
-            catch (UpstreamRateLimitedException exception)
-            {
-                logger.LogWarning(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} was rate limited by {Upstream}; asking the client to retry after {RetryAfter}",
-                    operation, objectCount, org, repo, exception.Upstream, exception.RetryAfter);
-                return LfsResults.RetryLater(HttpContext, new LfsBatchOptions { RetryAfter = exception.RetryAfter }, $"{exception.Upstream} is rate limiting requests.");
-            }
             catch (TransientUpstreamException exception)
             {
                 logger.LogWarning(exception, "Batch {Operation} of {ObjectCount} objects for {Org}/{Repo} could not reach {Upstream}; asking the client to retry",
