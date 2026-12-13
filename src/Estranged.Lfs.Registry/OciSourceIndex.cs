@@ -832,11 +832,18 @@ namespace Estranged.Lfs.Registry
             return new OciLayerDescriptor(OciVirtualTar.LayerMediaType, digest, size, bucketKey, Reused: false);
         }
 
-        public async Task<OciManifestResult> RegisterManifestAsync(
+        public Task<OciManifestResult> RegisterManifestAsync(
             Guid repositoryId,
             OciManifestRequest request,
             IObjectStreamReader blobs,
-            CancellationToken token)
+            CancellationToken token) => RegisterManifestAsync(repositoryId, request, blobs, token, retried: false);
+
+        private async Task<OciManifestResult> RegisterManifestAsync(
+            Guid repositoryId,
+            OciManifestRequest request,
+            IObjectStreamReader blobs,
+            CancellationToken token,
+            bool retried)
         {
             using var activity = Telemetry.StartActivity("oci.register_manifest", ActivityKind.Server);
             activity?.SetTag("lfs.repository.id", repositoryId.ToString("D"));
@@ -955,7 +962,18 @@ namespace Estranged.Lfs.Registry
             db.OciManifests.Add(document);
             var manifestDigest = document.Digest;
             var configDigest = document.ConfigDigest;
-            await db.SaveChangesAsync(token).ConfigureAwait(false);
+            try
+            {
+                await db.SaveChangesAsync(token).ConfigureAwait(false);
+            }
+            catch (DbUpdateException e) when (!retried && e.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
+            {
+                // Another target registered the same commit, or a layer of it, first: registering
+                // again finds its rows and keeps the manifest when the tree is the same.
+                db.ChangeTracker.Clear();
+                activity?.SetTag("oci.registration.raced", true);
+                return await RegisterManifestAsync(repositoryId, request, blobs, token, retried: true).ConfigureAwait(false);
+            }
             var reusedCount = descriptors.Count(d => d.Reused);
             var totalBytes = descriptors.Sum(d => d.Size);
             var hashedBytes = descriptors.Where(d => !d.Reused).Sum(d => d.Size);
