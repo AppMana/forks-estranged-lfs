@@ -323,15 +323,15 @@ sealed class S3FillStore : IFillStore
         }
     }
 
+    // The filler verified the file against its OID; multipart uploads carry
+    // objects past a single PUT's 5 GiB limit, with the SDK's per-part checksums.
     public Task PutAsync(string key, string path, string oid, long size, System.Threading.CancellationToken token) =>
-        client.PutObjectAsync(new Amazon.S3.Model.PutObjectRequest
+        new Amazon.S3.Transfer.TransferUtility(client).UploadAsync(new Amazon.S3.Transfer.TransferUtilityUploadRequest
         {
             BucketName = bucket,
             Key = key,
             FilePath = path,
             ContentType = BlobConstants.UploadMimeType,
-            // Storage verifies the content against the OID as well.
-            ChecksumSHA256 = Convert.ToBase64String(Convert.FromHexString(oid)),
         }, token);
 }
 sealed record S3FallbackConfig(
