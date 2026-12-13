@@ -297,4 +297,46 @@ public sealed class OciSourcePostgresTests : IAsyncLifetime
         Assert.Contains(layerA.Digest, configJson);
         Assert.Contains(layerB.Digest, configJson);
     }
+
+    private sealed class BarrierBlobReader : IObjectStreamReader
+    {
+        private readonly Dictionary<string, byte[]> blobs;
+        private readonly Barrier barrier;
+        public BarrierBlobReader(Dictionary<string, byte[]> blobs, Barrier barrier) => (this.blobs, this.barrier) = (blobs, barrier);
+        public async Task<Stream> OpenReadAsync(string oid, CancellationToken token)
+        {
+            // Both registrations have found no manifest before either one saves.
+            await Task.Run(() => barrier.SignalAndWait(TimeSpan.FromSeconds(30)), token);
+            return new MemoryStream(blobs[oid], writable: false);
+        }
+    }
+
+    [Fact]
+    public async Task TwoTargetsRegisteringTheSameCommitAtOnceBothGetTheManifest()
+    {
+        var bytes = Encoding.UTF8.GetBytes("asset-shared-by-two-targets");
+        var oid = HexSha256(bytes);
+        var blobs = new Dictionary<string, byte[]> { [oid] = bytes };
+        using var barrier = new Barrier(2);
+        OciManifestRequest Request() => new(
+            CommitSha: "3333333333333333333333333333333333333333",
+            Os: "linux",
+            Entries: new[] { new OciSourceEntry("Assets/shared.bin", oid, bytes.Length, BucketKey: "base") },
+            Kind: OciSourceKinds.Source);
+
+        async Task<OciManifestResult> Register()
+        {
+            await using var db = Db();
+            return await new OciSourceService(db).RegisterManifestAsync(repositoryId, Request(), new BarrierBlobReader(blobs, barrier), default);
+        }
+
+        var results = await Task.WhenAll(Task.Run(Register), Task.Run(Register));
+
+        Assert.Equal(results[0].Tag, results[1].Tag);
+        Assert.Equal(results[0].ManifestDigest, results[1].ManifestDigest);
+        Assert.Equal(results[0].ConfigDigest, results[1].ConfigDigest);
+        Assert.Equal(results[0].Layers.Select(l => l.Digest), results[1].Layers.Select(l => l.Digest));
+        await using var check = Db();
+        Assert.Equal(1, await check.OciManifests.CountAsync(x => x.RepositoryId == repositoryId));
+    }
 }
